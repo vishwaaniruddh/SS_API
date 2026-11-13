@@ -10,9 +10,9 @@ $width = min((int)($_GET['w'] ?? 400), 1200);
 $quality = min(max((int)($_GET['q'] ?? 70), 10), 100);
 
 if (empty($url)) {
-    // Return transparent 1x1 pixel instead of error
+    http_response_code(400);
     header('Content-Type: image/webp');
-    header('Cache-Control: public, max-age=86400');
+    header('Cache-Control: no-cache, no-store, must-revalidate');
     echo base64_decode('UklGRlYAAABXRUJQVlA4IEoAAADQAQCdASoBAAEAAkA4JZQCdAEO/hepgAAA/v3Nf/bpf7f/t3uHuHe2f8P/4H/J/6X/W/7L/sP/V/7v/2f+5/8H/y//n/+r/9v////7v/+4AAAA');
     exit;
 }
@@ -57,10 +57,21 @@ if (file_exists($cachePath) && (time() - filemtime($cachePath)) < 604800) {
 }
 
 $imageData = null;
+$localOrigFile = '';
 if (!empty($cleanPath)) {
     $localOrigFile = __DIR__ . '/../../yn/uploads/' . $cleanPath;
+    $newAdminOrigFile = __DIR__ . '/../../new_admin/yn/uploads/' . $cleanPath;
+    
     if (file_exists($localOrigFile) && filesize($localOrigFile) > 0) {
         $imageData = @file_get_contents($localOrigFile);
+    } elseif (file_exists($newAdminOrigFile) && filesize($newAdminOrigFile) > 0) {
+        $imageData = @file_get_contents($newAdminOrigFile);
+        // Auto-heal: copy to standard yn/uploads
+        $targetDir = dirname($localOrigFile);
+        if (!is_dir($targetDir)) {
+            @mkdir($targetDir, 0755, true);
+        }
+        @copy($newAdminOrigFile, $localOrigFile);
     }
 }
 
@@ -76,9 +87,36 @@ if ($imageData === null || $imageData === false) {
     curl_close($ch);
 
     if ($httpCode !== 200 || empty($imageData)) {
-        // Return transparent 1x1 WebP — no error, no console noise
+        // Try fallback to new_admin location if yn/uploads failed
+        if (strpos($url, '/yn/uploads/') !== false && strpos($url, '/new_admin/') === false) {
+            $altUrl = str_replace('/yn/uploads/', '/new_admin/yn/uploads/', $url);
+            $chAlt = curl_init($altUrl);
+            curl_setopt($chAlt, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($chAlt, CURLOPT_FOLLOWLOCATION, true);
+            curl_setopt($chAlt, CURLOPT_TIMEOUT, 8);
+            curl_setopt($chAlt, CURLOPT_SSL_VERIFYPEER, false);
+            $altData = curl_exec($chAlt);
+            $altCode = curl_getinfo($chAlt, CURLINFO_HTTP_CODE);
+            curl_close($chAlt);
+            
+            if ($altCode === 200 && !empty($altData)) {
+                $imageData = $altData;
+                if (!empty($localOrigFile)) {
+                    $targetDir = dirname($localOrigFile);
+                    if (!is_dir($targetDir)) {
+                        @mkdir($targetDir, 0755, true);
+                    }
+                    @file_put_contents($localOrigFile, $altData);
+                }
+            }
+        }
+    }
+
+    if (empty($imageData)) {
+        // Return 404 with no-cache so browser never caches missing image and onError fires
+        http_response_code(404);
         header('Content-Type: image/webp');
-        header('Cache-Control: public, max-age=86400');
+        header('Cache-Control: no-cache, no-store, must-revalidate');
         echo base64_decode('UklGRlYAAABXRUJQVlA4IEoAAADQAQCdASoBAAEAAkA4JZQCdAEO/hepgAAA/v3Nf/bpf7f/t3uHuHe2f8P/4H/J/6X/W/7L/sP/V/7v/2f+5/8H/y//n/+r/9v////7v/+4AAAA');
         exit;
     }
