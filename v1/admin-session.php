@@ -7,8 +7,10 @@
 
 require_once __DIR__ . '/../config.php';
 require_once __DIR__ . '/../../new_admin/Core/JwtService.php';
+require_once __DIR__ . '/../../new_admin/Core/Permissions.php';
 
 use Core\JwtService;
+use Core\Permissions;
 
 // Never cache auth state
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
@@ -58,7 +60,7 @@ $adminData = null;
 if (isset($con) && $con) {
     $colCheck = @mysqli_query($con, "SHOW COLUMNS FROM admin_users LIKE 'active_jti'");
     if ($colCheck && mysqli_num_rows($colCheck) > 0) {
-        $stmt = $con->prepare("SELECT id, username, status, active_jti FROM admin_users WHERE id = ? LIMIT 1");
+        $stmt = $con->prepare("SELECT id, username, role, permissions, status, email_verified, active_jti FROM admin_users WHERE id = ? LIMIT 1");
         if ($stmt) {
             $stmt->bind_param('i', $userId);
             $stmt->execute();
@@ -69,13 +71,19 @@ if (isset($con) && $con) {
             if (
                 $row &&
                 $row['status'] === 'active' &&
+                (int)($row['email_verified'] ?? 1) === 1 &&
                 !empty($row['active_jti']) &&
                 hash_equals((string)$row['active_jti'], (string)$payload['jti'])
             ) {
+                $role = $row['role'] ?? 'editor';
+                $perms = Permissions::resolveUserCapabilities($role, $row['permissions'] ?? null);
                 $authenticated = true;
                 $adminData = [
-                    'id'       => (int)$row['id'],
-                    'username' => $row['username'],
+                    'id'          => (int)$row['id'],
+                    'username'    => $row['username'],
+                    'role'        => $role,
+                    'permissions' => $perms,
+                    'can_edit_products' => ($role === 'administrator' || in_array('edit_products', $perms, true)),
                 ];
             }
         }
