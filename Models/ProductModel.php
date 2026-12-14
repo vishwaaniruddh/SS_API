@@ -501,12 +501,29 @@ class ProductModel extends Model {
         $cat_field = ($type === 'jewellery') ? 'subcat_id as cat_id' : 'product_for as cat_id';
         $img_field_col = ($type === 'jewellery') ? 'product_image' : 'gproduct_image';
 
-        $query = "SELECT $id_field as id, $product_desc as product_desc, $name_field as name, $code_field as code, sales_price as original_sales_price, rent_price as db_rent_price, deposit as db_deposit, price_source, availability, brand_name, size_avail, brand_color, $cat_field, $img_field_col as main_image 
+        $query = "SELECT $id_field as id, $product_desc as product_desc, short_desc, meta_title, meta_description, meta_keywords, ss_seo_keywords, $name_field as name, $code_field as code, sales_price as original_sales_price, rent_price as db_rent_price, deposit as db_deposit, price_source, availability, brand_name, size_avail, brand_color, $cat_field, $img_field_col as main_image 
                   FROM $table WHERE $id_field = $id";
         $result = $this->query($this->db, $query);
         $product = $this->fetchOne($result);
 
         if ($product) {
+            $seoPageType = ($type === 'jewellery') ? 'product' : 'garment';
+            $seoRes = @mysqli_query($this->db, "SELECT meta_title, meta_description, meta_keywords, focus_keyword FROM seo_meta WHERE page_type = '$seoPageType' AND entity_id = $id LIMIT 1");
+            if ($seoRes && ($seoRow = mysqli_fetch_assoc($seoRes))) {
+                if (empty(trim((string)($product['meta_title'] ?? ''))) && !empty($seoRow['meta_title'])) {
+                    $product['meta_title'] = $seoRow['meta_title'];
+                }
+                if (empty(trim((string)($product['meta_description'] ?? ''))) && !empty($seoRow['meta_description'])) {
+                    $product['meta_description'] = $seoRow['meta_description'];
+                }
+                if (empty(trim((string)($product['meta_keywords'] ?? ''))) && !empty($seoRow['meta_keywords'])) {
+                    $product['meta_keywords'] = $seoRow['meta_keywords'];
+                }
+                $product['focus_keyword'] = $seoRow['focus_keyword'] ?? '';
+            }
+            if (empty(trim((string)($product['meta_keywords'] ?? ''))) && !empty($product['ss_seo_keywords'])) {
+                $product['meta_keywords'] = $product['ss_seo_keywords'];
+            }
             $product['type'] = $type;
             $product['colors'] = $this->parseColors($product['brand_color'] ?? '');
             $product['details'] = $this->getProductDetails($product);
