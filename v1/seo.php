@@ -35,6 +35,27 @@ $decodeLegacyBlogHtml = function (string $content): string {
     return $content;
 };
 
+$resolveBlogImageUrl = function (string $img, string $contentHtml = ''): string {
+    $img = trim($img);
+    if ($img === '' && $contentHtml !== '') {
+        if (preg_match('/<img[^>]+src=["\']([^"\']+)["\']/i', $contentHtml, $m)) {
+            $img = trim($m[1]);
+        }
+    }
+    if ($img === '') return '';
+    if (str_starts_with($img, 'http://') || str_starts_with($img, 'https://')) {
+        return $img;
+    }
+    $clean = ltrim($img, '/');
+    if (str_starts_with($clean, 'yn/')) {
+        $clean = substr($clean, 3);
+    }
+    if (str_starts_with($clean, 'uploads/')) {
+        return 'https://srishringarr.com/yn/' . $clean;
+    }
+    return 'https://srishringarr.com/yn/uploads/' . $clean;
+};
+
 if (isset($_GET['blog_slug']) || isset($_GET['blog_id'])) {
     $blogId = isset($_GET['blog_id']) ? (int)$_GET['blog_id'] : 0;
     $rawSlug = trim((string)($_GET['blog_slug'] ?? ''));
@@ -64,6 +85,8 @@ if (isset($_GET['blog_slug']) || isset($_GET['blog_id'])) {
         $blog['slug'] = $makeBlogSlug($blog);
         $plain = html_entity_decode(trim(preg_replace('/\s+/', ' ', strip_tags((string)$blog['content']))), ENT_QUOTES | ENT_HTML5, 'UTF-8');
         $blog['excerpt'] = mb_substr($plain, 0, 180) . (mb_strlen($plain) > 180 ? '...' : '');
+        $blog['image_url'] = $resolveBlogImageUrl((string)($blog['image'] ?? ''), (string)$blog['content']);
+        $blog['reading_minutes'] = max(2, (int)ceil(str_word_count($plain) / 180));
         $linkSlug = mysqli_real_escape_string($db, trim((string)($blog['link'] ?? ''), '/'));
         $metaRes = $linkSlug !== '' ? @mysqli_query($db, "SELECT meta_title, meta_description, meta_keywords, focus_keyword FROM seo_meta WHERE page_type = 'blog' AND url_slug = '{$linkSlug}' LIMIT 1") : false;
         if ($metaRes && ($meta = mysqli_fetch_assoc($metaRes))) {
@@ -88,6 +111,8 @@ if (isset($_GET['blogs'])) {
             $row['slug'] = $makeBlogSlug($row);
             $plain = html_entity_decode(trim(preg_replace('/\s+/', ' ', strip_tags((string)$row['content']))), ENT_QUOTES | ENT_HTML5, 'UTF-8');
             $row['excerpt'] = mb_substr($plain, 0, 180) . (mb_strlen($plain) > 180 ? '...' : '');
+            $row['image_url'] = $resolveBlogImageUrl((string)($row['image'] ?? ''), (string)$row['content']);
+            $row['reading_minutes'] = max(2, (int)ceil(str_word_count($plain) / 180));
             $blogs[] = $row;
         }
     }

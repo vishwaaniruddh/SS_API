@@ -15,6 +15,9 @@ class Database {
             if ($type === 'con' || $type === 'conn') {
                 if (isset($GLOBALS['con'])) self::$instances['con'] = $GLOBALS['con'];
                 else if (isset($con)) self::$instances['con'] = $con;
+                if (!empty(self::$instances['con'])) {
+                    @mysqli_query(self::$instances['con'], "SET time_zone = '+05:30'");
+                }
             } else if ($type === 'con3') {
                 if (!isset($GLOBALS['con3']) || !$GLOBALS['con3']) {
                     $is_local = isset($_SERVER['HTTP_HOST']) && (in_array($_SERVER['HTTP_HOST'], ['localhost', '127.0.0.1', '::1']) || strpos($_SERVER['HTTP_HOST'], 'localhost:') === 0);
