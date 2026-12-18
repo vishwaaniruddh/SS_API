@@ -57,6 +57,8 @@ if ($db3) {
 }
 
 $SITE_ORIGIN = 'https://srishringarr.com';
+$UPLOADS_FS_ROOT = realpath(__DIR__ . '/../../yn/uploads') ?: '';
+$HAS_LIVE_UPLOADS = ($UPLOADS_FS_ROOT !== '' && is_dir($UPLOADS_FS_ROOT) && !empty(glob($UPLOADS_FS_ROOT . '/20*', GLOB_ONLYDIR)));
 $discountService = new DiscountService();
 
 function gmc_slugify(string $text): string {
@@ -93,6 +95,49 @@ function gmc_normalize_image(?string $img, string $origin): ?string {
     $clean = ltrim(str_replace(['../../yn/uploads', '../yn/uploads', '/yn/uploads', 'yn/uploads/'], ['', '', '', ''], $img), '/');
     $url = $origin . '/yn/uploads/' . $clean;
     return gmc_is_valid_image($url) ? $url : null;
+}
+
+/**
+ * Resolve /yn/uploads URLs on local disk when running on the live host so
+ * 404 images and <250x250 thumbnails are filtered out and highest-res image
+ * becomes the primary <g:image_link>.
+ */
+function gmc_filter_and_sort_images(array $urls, string $origin, string $uploadsRoot, bool $hasLiveUploads): array {
+    if (!$hasLiveUploads || $uploadsRoot === '') {
+        return array_values(array_unique($urls));
+    }
+
+    $prefix = rtrim($origin, '/') . '/yn/uploads/';
+    $valid = [];
+    foreach (array_unique($urls) as $url) {
+        if (strpos($url, $prefix) !== 0) {
+            $valid[] = ['url' => $url, 'area' => 250000];
+            continue;
+        }
+        $rel = rawurldecode(substr($url, strlen($prefix)));
+        $rel = ltrim(str_replace(['..\\', '../'], '', $rel), '/\\');
+        $localPath = $uploadsRoot . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel);
+        if (!is_file($localPath)) {
+            continue;
+        }
+        $sz = @getimagesize($localPath);
+        if (!$sz || empty($sz[0]) || empty($sz[1])) {
+            continue;
+        }
+        $w = (int)$sz[0];
+        $h = (int)$sz[1];
+        if ($w < 250 || $h < 250) {
+            continue;
+        }
+        $valid[] = ['url' => $url, 'area' => $w * $h];
+    }
+
+    if (empty($valid)) {
+        return [];
+    }
+
+    usort($valid, static fn($a, $b) => $b['area'] <=> $a['area']);
+    return array_column($valid, 'url');
 }
 
 function gmc_parse_colors(?string $raw): array {
@@ -282,6 +327,8 @@ foreach ($products as $p) {
         }
     }
     if (empty($imgs)) continue; // GMC requires a valid product image
+    $imgs = gmc_filter_and_sort_images($imgs, $SITE_ORIGIN, $UPLOADS_FS_ROOT, $HAS_LIVE_UPLOADS);
+    if (empty($imgs)) continue; // Skip broken 404 or <250x250 images on live host
 
     // Sale price calculation matching ProductModel::calculateDetailsWithBatchData
     $priceSource = $p['price_source'] ?? 'pos';
