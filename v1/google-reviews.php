@@ -260,6 +260,16 @@ $summaryUrl = ($settings['google_reviews_url'] ?? '') !== ''
         ? $settings['google_place_url']
         : 'https://www.google.com/search?q=Sri+Shringarr+Fashion+Studio+reviews');
 
+$updatedAt = date('c');
+$dataPayload = [
+    'source' => 'moderated_db',
+    'rating' => $summaryRating,
+    'total_ratings' => $summaryTotal,
+    'url' => $summaryUrl,
+    'reviews' => $approvedReviews,
+    'updated_at' => $updatedAt,
+];
+
 $payload = [
     'status' => 'success',
     'source' => 'moderated_db',
@@ -267,8 +277,9 @@ $payload = [
     'total_ratings' => $summaryTotal,
     'url' => $summaryUrl,
     'reviews' => $approvedReviews,
+    'data' => $dataPayload,
     'cached' => false,
-    'updated_at' => date('c'),
+    'updated_at' => $updatedAt,
 ];
 
 @file_put_contents($cacheFile, json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
