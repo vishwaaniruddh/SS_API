@@ -1,199 +1,273 @@
 <?php
-/**
- * Google Places Reviews Proxy (24-hour cached)
- * Endpoint: GET /API/v1/google-reviews.php
- * Reads `google_place_id` and `google_places_api_key` from `site_settings`
- * configured in `/new_admin` -> WhatsApp & Store Info.
- * Supports Places API (New) with fallback to Legacy Places Details API.
- */
+header('Content-Type: application/json; charset=utf-8');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, OPTIONS');
+header('Cache-Control: public, max-age=300');
 
-@ini_set('display_errors', '0');
-
-if (session_status() === PHP_SESSION_NONE) {
-    @session_start();
-}
-if (!isset($_SESSION['gid'])) {
-    $_SESSION['gid'] = 0;
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'OPTIONS') {
+    http_response_code(204);
+    exit;
 }
 
 require_once __DIR__ . '/../config.php';
-@restore_error_handler();
-@restore_exception_handler();
 
-header('Content-Type: application/json; charset=UTF-8');
-header('Cache-Control: public, max-age=3600');
+$cacheDir = __DIR__ . '/../cache';
+if (!is_dir($cacheDir)) {
+    @mkdir($cacheDir, 0775, true);
+}
+$cacheFile = $cacheDir . '/google_reviews.json';
+$placesSyncMarker = $cacheDir . '/google_places_sync.txt';
+$cacheTtl = 21600; // 6 hours (cleared immediately on admin moderation)
+$forceRefresh = !empty($_GET['refresh']) || !empty($_GET['nocache']);
 
-$cacheFile = __DIR__ . '/../cache/google_reviews.json';
-$cacheTtl = 86400; // 24 hours
-$forceRefresh = !empty($_GET['refresh']);
-
-if (!$forceRefresh && is_file($cacheFile) && (time() - @filemtime($cacheFile)) < $cacheTtl) {
-    $cached = @file_get_contents($cacheFile);
-    if ($cached !== false) {
-        header('X-Reviews-Cache: HIT');
-        echo $cached;
-        exit;
+if (!$forceRefresh && is_file($cacheFile) && (time() - filemtime($cacheFile)) < $cacheTtl) {
+    $cachedJson = file_get_contents($cacheFile);
+    if ($cachedJson !== false) {
+        $decoded = json_decode($cachedJson, true);
+        if (is_array($decoded) && isset($decoded['reviews'])) {
+            $decoded['cached'] = true;
+            echo json_encode($decoded, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            exit;
+        }
     }
 }
 
-global $con;
-$placeId = '';
-$apiKey = '';
+$ensureSchema = function ($con) {
+    if (!$con) return;
+    mysqli_query($con, "CREATE TABLE IF NOT EXISTS google_reviews (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        external_id VARCHAR(191) DEFAULT NULL,
+        author_name VARCHAR(191) NOT NULL,
+        profile_photo_url VARCHAR(500) DEFAULT '',
+        rating DECIMAL(2,1) NOT NULL DEFAULT 5.0,
+        review_text TEXT,
+        relative_time VARCHAR(120) DEFAULT '',
+        review_time INT UNSIGNED DEFAULT 0,
+        photos_json MEDIUMTEXT,
+        source VARCHAR(40) NOT NULL DEFAULT 'manual',
+        is_approved TINYINT(1) NOT NULL DEFAULT 0,
+        is_featured TINYINT(1) NOT NULL DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY uniq_external_id (external_id),
+        KEY idx_status_featured (is_approved, is_featured, review_time)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
-if ($con) {
-    mysqli_set_charset($con, 'utf8mb4');
-    $res = @mysqli_query($con, "SELECT setting_key, setting_value FROM site_settings WHERE setting_key IN ('google_place_id', 'google_places_api_key')");
+    mysqli_query($con, "CREATE TABLE IF NOT EXISTS site_settings (
+        setting_key VARCHAR(100) PRIMARY KEY,
+        setting_value TEXT,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+};
+
+if (isset($con) && $con) {
+    $ensureSchema($con);
+}
+
+$settings = [];
+if (isset($con) && $con) {
+    $res = mysqli_query($con, "SELECT setting_key, setting_value FROM site_settings WHERE setting_key IN ('google_place_id','google_places_api_key','google_rating_override','google_total_reviews_override','google_reviews_url','google_place_rating','google_place_total_ratings','google_place_url')");
     if ($res) {
         while ($row = mysqli_fetch_assoc($res)) {
-            if ($row['setting_key'] === 'google_place_id') {
-                $placeId = trim((string)$row['setting_value']);
-            } elseif ($row['setting_key'] === 'google_places_api_key') {
-                $apiKey = trim((string)$row['setting_value']);
-            }
+            $settings[$row['setting_key']] = trim((string)$row['setting_value']);
         }
     }
 }
 
-if ($placeId === '' || $apiKey === '') {
-    echo json_encode([
-        'status' => 'success',
-        'data' => [
-            'configured' => false,
-            'rating' => null,
-            'total_ratings' => 0,
-            'url' => 'https://www.google.com/maps/search/?api=1&query=Sri+Shringarr+Fashion+Studio+Vile+Parle+East+Mumbai',
-            'reviews' => [],
-            'message' => 'Google Places API key or Place ID not configured yet in new_admin.',
+$placeId = $settings['google_place_id'] ?? (getenv('GOOGLE_PLACE_ID') ?: '');
+$apiKey  = $settings['google_places_api_key'] ?? (getenv('GOOGLE_PLACES_API_KEY') ?: '');
+
+// Background / periodic Places API sync into Pending queue (never auto-publishes)
+$needsPlacesSync = ($placeId !== '' && $apiKey !== '' && function_exists('curl_init'))
+    && (!empty($_GET['refresh']) || !is_file($placesSyncMarker) || (time() - filemtime($placesSyncMarker)) >= 86400);
+
+if ($needsPlacesSync && isset($con) && $con) {
+    $synced = null;
+
+    // 1. Places API (New)
+    $urlNew = 'https://places.googleapis.com/v1/places/' . rawurlencode($placeId) . '?languageCode=en';
+    $ch = curl_init($urlNew);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_TIMEOUT => 8,
+        CURLOPT_HTTPHEADER => [
+            'X-Goog-Api-Key: ' . $apiKey,
+            'X-Goog-FieldMask: id,displayName,rating,userRatingCount,googleMapsUri,reviews',
         ],
     ]);
-    exit;
-}
-
-function gr_http_get(string $url, array $headers = []): array {
-    $ch = curl_init($url);
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_TIMEOUT, 10);
-    curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
-    if (!empty($headers)) {
-        curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-    }
-    $body = curl_exec($ch);
-    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    $err = curl_error($ch);
+    $resp = curl_exec($ch);
+    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
     curl_close($ch);
-    return ['code' => $code, 'body' => $body, 'err' => $err];
-}
 
-$normalized = null;
-
-// 1. Try Places API (New): https://places.googleapis.com/v1/places/{placeId}
-$newUrl = 'https://places.googleapis.com/v1/places/' . rawurlencode($placeId);
-$newResp = gr_http_get($newUrl, [
-    'X-Goog-Api-Key: ' . $apiKey,
-    'X-Goog-FieldMask: id,displayName,rating,userRatingCount,googleMapsUri,reviews',
-]);
-
-if ($newResp['code'] === 200 && is_string($newResp['body'])) {
-    $data = json_decode($newResp['body'], true);
-    if (is_array($data) && isset($data['rating'])) {
-        $reviews = [];
-        foreach (($data['reviews'] ?? []) as $r) {
-            $text = (string)($r['text']['text'] ?? $r['originalText']['text'] ?? '');
-            if ($text === '') continue;
-            $pubTime = !empty($r['publishTime']) ? strtotime((string)$r['publishTime']) : 0;
-            $origLang = (string)($r['originalText']['languageCode'] ?? 'en');
-            $dispLang = (string)($r['text']['languageCode'] ?? $origLang);
-            $reviews[] = [
-                'author_name' => (string)($r['authorAttribution']['displayName'] ?? 'Google Reviewer'),
-                'profile_photo_url' => (string)($r['authorAttribution']['photoUri'] ?? ''),
-                'rating' => (float)($r['rating'] ?? 5),
-                'relative_time_description' => (string)($r['relativePublishTimeDescription'] ?? ''),
-                'time' => $pubTime ?: 0,
-                'text' => $text,
-                'language' => $dispLang,
-                'translated' => ($origLang !== '' && $dispLang !== '' && $origLang !== $dispLang),
-            ];
-        }
-        $normalized = [
-            'configured' => true,
-            'source' => 'places_v1',
-            'rating' => (float)$data['rating'],
-            'total_ratings' => (int)($data['userRatingCount'] ?? count($reviews)),
-            'url' => (string)($data['googleMapsUri'] ?? ('https://www.google.com/maps/place/?q=place_id:' . rawurlencode($placeId))),
-            'reviews' => $reviews,
-        ];
-    }
-}
-
-// 2. Fallback to Legacy Places Details API if Places API (New) isn't enabled on that key
-if ($normalized === null) {
-    $legacyUrl = 'https://maps.googleapis.com/maps/api/place/details/json?place_id='
-        . rawurlencode($placeId)
-        . '&fields=name,rating,user_ratings_total,url,reviews'
-        . '&reviews_sort=most_relevant'
-        . '&key=' . rawurlencode($apiKey);
-    $legResp = gr_http_get($legacyUrl);
-    if ($legResp['code'] === 200 && is_string($legResp['body'])) {
-        $data = json_decode($legResp['body'], true);
-        if (is_array($data) && ($data['status'] ?? '') === 'OK' && isset($data['result'])) {
-            $resObj = $data['result'];
-            $reviews = [];
-            foreach (($resObj['reviews'] ?? []) as $r) {
-                $text = (string)($r['text'] ?? '');
-                if ($text === '') continue;
-                $reviews[] = [
-                    'author_name' => (string)($r['author_name'] ?? 'Google Reviewer'),
-                    'profile_photo_url' => (string)($r['profile_photo_url'] ?? ''),
-                    'rating' => (float)($r['rating'] ?? 5),
-                    'relative_time_description' => (string)($r['relative_time_description'] ?? ''),
-                    'time' => (int)($r['time'] ?? 0),
-                    'text' => $text,
-                    'language' => (string)($r['language'] ?? 'en'),
-                    'translated' => !empty($r['translated']),
+    if ($httpCode === 200 && $resp) {
+        $data = json_decode($resp, true);
+        if (is_array($data)) {
+            $revs = [];
+            foreach ((array)($data['reviews'] ?? []) as $rev) {
+                $author = $rev['authorAttribution']['displayName'] ?? 'Google User';
+                $ts = isset($rev['publishTime']) ? (int)(strtotime($rev['publishTime']) ?: time()) : time();
+                $extId = !empty($rev['name'])
+                    ? 'gp_' . sha1((string)$rev['name'])
+                    : 'gp_' . sha1($author . '|' . $ts);
+                $revs[] = [
+                    'external_id' => $extId,
+                    'author_name' => $author,
+                    'profile_photo_url' => $rev['authorAttribution']['photoUri'] ?? '',
+                    'rating' => (float)($rev['rating'] ?? 5),
+                    'relative_time_description' => $rev['relativePublishTimeDescription'] ?? '',
+                    'text' => $rev['text']['text'] ?? ($rev['originalText']['text'] ?? ''),
+                    'time' => $ts,
                 ];
             }
-            $normalized = [
-                'configured' => true,
-                'source' => 'places_legacy',
-                'rating' => isset($resObj['rating']) ? (float)$resObj['rating'] : null,
-                'total_ratings' => (int)($resObj['user_ratings_total'] ?? count($reviews)),
-                'url' => (string)($resObj['url'] ?? ('https://www.google.com/maps/place/?q=place_id:' . rawurlencode($placeId))),
-                'reviews' => $reviews,
+            $synced = [
+                'rating' => isset($data['rating']) ? (float)$data['rating'] : null,
+                'total_ratings' => isset($data['userRatingCount']) ? (int)$data['userRatingCount'] : null,
+                'url' => $data['googleMapsUri'] ?? '',
+                'reviews' => $revs,
+            ];
+        }
+    }
+
+    // 2. Fallback Legacy Places Details API
+    if ($synced === null) {
+        $urlLegacy = 'https://maps.googleapis.com/maps/api/place/details/json?place_id=' . urlencode($placeId)
+            . '&fields=name,rating,user_ratings_total,url,reviews&reviews_sort=newest&key=' . urlencode($apiKey);
+        $ch2 = curl_init($urlLegacy);
+        curl_setopt_array($ch2, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 8,
+        ]);
+        $resp2 = curl_exec($ch2);
+        $httpCode2 = (int)curl_getinfo($ch2, CURLINFO_HTTP_CODE);
+        curl_close($ch2);
+
+        if ($httpCode2 === 200 && $resp2) {
+            $data2 = json_decode($resp2, true);
+            if (!empty($data2['status']) && $data2['status'] === 'OK' && !empty($data2['result'])) {
+                $r = $data2['result'];
+                $revs = [];
+                foreach ((array)($r['reviews'] ?? []) as $rev) {
+                    $author = $rev['author_name'] ?? 'Google User';
+                    $ts = (int)($rev['time'] ?? time());
+                    $revs[] = [
+                        'external_id' => 'gp_' . sha1($author . '|' . $ts),
+                        'author_name' => $author,
+                        'profile_photo_url' => $rev['profile_photo_url'] ?? '',
+                        'rating' => (float)($rev['rating'] ?? 5),
+                        'relative_time_description' => $rev['relative_time_description'] ?? '',
+                        'text' => $rev['text'] ?? '',
+                        'time' => $ts,
+                    ];
+                }
+                $synced = [
+                    'rating' => isset($r['rating']) ? (float)$r['rating'] : null,
+                    'total_ratings' => isset($r['user_ratings_total']) ? (int)$r['user_ratings_total'] : null,
+                    'url' => $r['url'] ?? '',
+                    'reviews' => $revs,
+                ];
+            }
+        }
+    }
+
+    if ($synced !== null) {
+        $saveKv = [
+            'google_place_rating' => $synced['rating'] !== null ? (string)$synced['rating'] : ($settings['google_place_rating'] ?? ''),
+            'google_place_total_ratings' => $synced['total_ratings'] !== null ? (string)$synced['total_ratings'] : ($settings['google_place_total_ratings'] ?? ''),
+            'google_place_url' => !empty($synced['url']) ? (string)$synced['url'] : ($settings['google_place_url'] ?? ''),
+        ];
+        foreach ($saveKv as $k => $v) {
+            if ($v === '') continue;
+            $settings[$k] = $v;
+            $stmtKv = mysqli_prepare($con, "INSERT INTO site_settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)");
+            if ($stmtKv) {
+                mysqli_stmt_bind_param($stmtKv, "ss", $k, $v);
+                mysqli_stmt_execute($stmtKv);
+                mysqli_stmt_close($stmtKv);
+            }
+        }
+        foreach ($synced['reviews'] as $rev) {
+            $stmtIns = mysqli_prepare($con, "INSERT IGNORE INTO google_reviews (external_id, author_name, profile_photo_url, rating, review_text, relative_time, review_time, photos_json, source, is_approved) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'google_places', 0)");
+            if ($stmtIns) {
+                mysqli_stmt_bind_param(
+                    $stmtIns,
+                    "sssdssi",
+                    $rev['external_id'],
+                    $rev['author_name'],
+                    $rev['profile_photo_url'],
+                    $rev['rating'],
+                    $rev['text'],
+                    $rev['relative_time_description'],
+                    $rev['time']
+                );
+                mysqli_stmt_execute($stmtIns);
+                mysqli_stmt_close($stmtIns);
+            }
+        }
+        @file_put_contents($placesSyncMarker, (string)time());
+    }
+}
+
+$baseOrigin = !empty($is_local) ? 'http://127.0.0.1/ss' : 'https://srishringarr.com';
+$approvedReviews = [];
+
+if (isset($con) && $con) {
+    $res = mysqli_query($con, "SELECT id, author_name, profile_photo_url, rating, review_text, relative_time, review_time, photos_json, source, is_featured FROM google_reviews WHERE is_approved = 1 ORDER BY is_featured DESC, review_time DESC, id DESC LIMIT 100");
+    if ($res) {
+        while ($row = mysqli_fetch_assoc($res)) {
+            $rawPhotos = json_decode((string)($row['photos_json'] ?? '[]'), true);
+            $photos = [];
+            if (is_array($rawPhotos)) {
+                foreach ($rawPhotos as $p) {
+                    $p = trim((string)$p);
+                    if ($p === '') continue;
+                    if (str_starts_with($p, '/')) {
+                        $photos[] = $baseOrigin . $p;
+                    } else {
+                        $photos[] = $p;
+                    }
+                }
+            }
+            $approvedReviews[] = [
+                'id' => (int)$row['id'],
+                'author_name' => (string)$row['author_name'],
+                'profile_photo_url' => (string)$row['profile_photo_url'],
+                'rating' => (float)$row['rating'],
+                'relative_time_description' => (string)$row['relative_time'],
+                'text' => (string)$row['review_text'],
+                'time' => (int)$row['review_time'],
+                'photos' => $photos,
+                'featured' => !empty($row['is_featured']),
+                'source' => (string)$row['source'],
+                'translated' => false,
             ];
         }
     }
 }
 
-if ($normalized !== null) {
-    $payload = json_encode(['status' => 'success', 'data' => $normalized], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
-    $cacheDir = dirname($cacheFile);
-    if (!is_dir($cacheDir)) @mkdir($cacheDir, 0755, true);
-    if (is_dir($cacheDir) && is_writable($cacheDir) && $payload !== false) {
-        @file_put_contents($cacheFile, $payload);
-    }
-    header('X-Reviews-Cache: MISS');
-    echo $payload;
-    exit;
-}
+$summaryRating = ($settings['google_rating_override'] ?? '') !== ''
+    ? (float)$settings['google_rating_override']
+    : (($settings['google_place_rating'] ?? '') !== '' ? (float)$settings['google_place_rating'] : 4.7);
 
-// Graceful fallback: serve stale cache if available, else empty configured response
-if (is_file($cacheFile)) {
-    $stale = @file_get_contents($cacheFile);
-    if ($stale !== false) {
-        header('X-Reviews-Cache: STALE');
-        echo $stale;
-        exit;
-    }
-}
+$summaryTotal = ($settings['google_total_reviews_override'] ?? '') !== ''
+    ? (int)$settings['google_total_reviews_override']
+    : (($settings['google_place_total_ratings'] ?? '') !== '' ? (int)$settings['google_place_total_ratings'] : 326);
 
-echo json_encode([
+$summaryUrl = ($settings['google_reviews_url'] ?? '') !== ''
+    ? $settings['google_reviews_url']
+    : (($settings['google_place_url'] ?? '') !== ''
+        ? $settings['google_place_url']
+        : 'https://www.google.com/search?q=Sri+Shringarr+Fashion+Studio+reviews');
+
+$payload = [
     'status' => 'success',
-    'data' => [
-        'configured' => true,
-        'rating' => null,
-        'total_ratings' => 0,
-        'url' => 'https://www.google.com/maps/place/?q=place_id:' . rawurlencode($placeId),
-        'reviews' => [],
-        'message' => 'Could not fetch reviews from Google Places API. Check API key restrictions & billing.',
-    ],
-]);
+    'source' => 'moderated_db',
+    'rating' => $summaryRating,
+    'total_ratings' => $summaryTotal,
+    'url' => $summaryUrl,
+    'reviews' => $approvedReviews,
+    'cached' => false,
+    'updated_at' => date('c'),
+];
+
+@file_put_contents($cacheFile, json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
