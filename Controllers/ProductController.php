@@ -22,7 +22,8 @@ class ProductController extends Controller {
             'featured' => isset($_GET['featured']) ? (bool)$_GET['featured'] : false,
             'sort' => isset($_GET['sort']) ? $_GET['sort'] : 'sku_desc',
             'type' => isset($_GET['type']) ? $_GET['type'] : '',
-            'color' => isset($_GET['color']) ? $_GET['color'] : (isset($_GET['colors']) ? $_GET['colors'] : '')
+            'color' => isset($_GET['color']) ? $_GET['color'] : (isset($_GET['colors']) ? $_GET['colors'] : ''),
+            'refresh' => !empty($_GET['refresh']),
         ];
 
         try {

@@ -129,6 +129,12 @@ if (mysqli_query($con, $query)) {
         error_log("Legacy DB Sync Success for Order #$orderId: " . json_encode($syncResult));
     }
 
+    // Invalidate catalog cache so stock & sold-out status update immediately
+    $catalogCacheFile = __DIR__ . '/../cache/catalog_all_v1.json';
+    if (is_file($catalogCacheFile)) {
+        @unlink($catalogCacheFile);
+    }
+
     echo json_encode(['status' => 'success', 'order_id' => $orderId]);
 } else {
     echo json_encode(['status' => 'error', 'message' => 'Order insertion error: ' . mysqli_error($con)]);

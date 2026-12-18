@@ -53,6 +53,11 @@ while ($item = mysqli_fetch_assoc($itemsQuery)) {
 // Log the activity
 error_log("Stock Reduction for Order #$orderId: " . implode(" | ", $results));
 
+$catalogCacheFile = __DIR__ . '/../cache/catalog_all_v1.json';
+if (is_file($catalogCacheFile)) {
+    @unlink($catalogCacheFile);
+}
+
 echo json_encode([
     'status' => 'success',
     'message' => "Stock reduction processed for $successCount items",

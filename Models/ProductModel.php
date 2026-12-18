@@ -5,6 +5,9 @@ use API\Core\Model;
 
 class ProductModel extends Model {
     
+    private const CATALOG_CACHE_FILE = __DIR__ . '/../cache/catalog_all_v1.json';
+    private const CATALOG_CACHE_TTL = 900; // 15 minutes
+
     private $discountService;
 
     public function __construct() {
@@ -12,208 +15,184 @@ class ProductModel extends Model {
         $this->discountService = new \API\Services\DiscountService();
     }
 
-    public function getProducts($params = []) {
-        $records_per_page = $params['limit'] ?? 20;
-        $page = $params['page'] ?? 1;
-        $offset = ($page - 1) * $records_per_page;
-        $search = $params['search'] ?? '';
-        $category_param = $params['category'] ?? '';
-        $minPrice = $params['min_price'] ?? 0;
-        $maxPrice = $params['max_price'] ?? 1000000;
-        $type_filter = $params['type'] ?? '';
+    public static function invalidateCatalogCache(): void {
+        if (is_file(self::CATALOG_CACHE_FILE)) {
+            @unlink(self::CATALOG_CACHE_FILE);
+        }
+    }
 
-        $jewellery_search = '';
-        $garments_search = '';
-        
-        if ($type_filter === 'jewellery') {
-            $garments_search .= " AND 1=0";
-        } elseif ($type_filter === 'garments') {
-            $jewellery_search .= " AND 1=0";
+    private function getCatalogSnapshot(bool $forceRefresh = false): ?array {
+        $cacheFile = self::CATALOG_CACHE_FILE;
+        if (!$forceRefresh && is_file($cacheFile) && (time() - @filemtime($cacheFile)) < self::CATALOG_CACHE_TTL) {
+            $raw = @file_get_contents($cacheFile);
+            if ($raw !== false) {
+                $decoded = json_decode($raw, true);
+                if (is_array($decoded) && isset($decoded['items']) && is_array($decoded['items'])) {
+                    return $decoded;
+                }
+            }
         }
-        
-        $featured = $params['featured'] ?? false;
-        if ($featured) {
-            $jewellery_search .= " AND p.featured = 1";
-            $garments_search .= " AND gp.featured = 1";
-        }
-        
-        if (!empty($search)) {
-            $search = mysqli_real_escape_string($this->db, $search);
-            $jewellery_search = " AND (p.product_name LIKE '%$search%' OR p.product_code LIKE '%$search%')";
-            $garments_search = " AND (gp.gproduct_name LIKE '%$search%' OR gp.gproduct_code LIKE '%$search%')";
+        return $this->buildCatalogSnapshot();
+    }
+
+    private function buildCatalogSnapshot(): ?array {
+        if (!$this->db) {
+            return null;
         }
 
-        if (!empty($category_param)) {
-            if (strpos($category_param, ':') !== false) {
-                list($type, $id) = explode(':', $category_param);
-                $id = (int)$id;
-                if ($type === 'garment') {
-                    $garments_search .= " AND (gp.garment_id = $id OR gp.product_for = $id OR EXISTS (SELECT 1 FROM product_categories pc WHERE pc.product_id = gp.gproduct_id AND pc.product_type = 'garments' AND (pc.legacy_category_id = $id OR pc.legacy_subcategory_id = $id)))";
-                    $jewellery_search .= " AND 1=0";
-                } elseif ($type === 'jewel_main' || $type === 'jewel_parent') {
-                    $jewellery_search .= " AND (
-                        p.categories_id = $id 
-                        OR p.subcat_id = $id 
-                        OR p.subcat_id IN (SELECT subcat_id FROM subcat1 WHERE maincat_id = $id) 
-                        OR p.categories_id IN (SELECT maincat_id FROM subcat1 WHERE subcat_id = $id) 
-                        OR EXISTS (
-                            SELECT 1 FROM product_categories pc 
-                            WHERE pc.product_id = p.product_id AND pc.product_type = 'jewellery' 
-                            AND (
-                                pc.legacy_category_id = $id 
-                                OR pc.legacy_subcategory_id = $id 
-                                OR pc.legacy_subcategory_id IN (SELECT subcat_id FROM subcat1 WHERE maincat_id = $id)
-                                OR pc.legacy_category_id IN (SELECT maincat_id FROM subcat1 WHERE subcat_id = $id)
-                            )
-                        )
-                    )";
-                    $garments_search .= " AND 1=0";
-                } elseif ($type === 'jewel_sub' || $type === 'jewel_child') {
-                    $jewellery_search .= " AND (
-                        p.subcat_id = $id 
-                        OR p.categories_id = $id 
-                        OR EXISTS (
-                            SELECT 1 FROM product_categories pc 
-                            WHERE pc.product_id = p.product_id AND pc.product_type = 'jewellery' 
-                            AND (pc.legacy_subcategory_id = $id OR pc.legacy_category_id = $id)
-                        )
-                    )";
-                    $garments_search .= " AND 1=0";
+        // 1. Load subcat1 mapping (tiny lookup table)
+        $subcatToMain = [];
+        $mainToSubcats = [];
+        $subRes = @mysqli_query($this->db, "SELECT subcat_id, maincat_id FROM subcat1");
+        if ($subRes) {
+            while ($sr = mysqli_fetch_assoc($subRes)) {
+                $sid = (int)$sr['subcat_id'];
+                $mid = (int)$sr['maincat_id'];
+                $subcatToMain[$sid] = $mid;
+                $mainToSubcats[$mid][$sid] = true;
+            }
+        }
+
+        // 2. Load product_categories mapping
+        $pcMap = [];
+        $pcRes = @mysqli_query($this->db, "SELECT product_id, product_type, legacy_category_id, legacy_subcategory_id FROM product_categories");
+        if ($pcRes) {
+            while ($pr = mysqli_fetch_assoc($pcRes)) {
+                $key = $pr['product_type'] . ':' . (int)$pr['product_id'];
+                if (!empty($pr['legacy_category_id'])) {
+                    $pcMap[$key]['cats'][(int)$pr['legacy_category_id']] = true;
+                }
+                if (!empty($pr['legacy_subcategory_id'])) {
+                    $pcMap[$key]['subcats'][(int)$pr['legacy_subcategory_id']] = true;
                 }
             }
         }
 
-        $color_param = $params['color'] ?? $params['colors'] ?? '';
-        if (!empty($color_param)) {
-            $colorEsc = mysqli_real_escape_string($this->db, trim($color_param));
-            $jewellery_search .= " AND p.brand_color LIKE '%$colorEsc%'";
-            $garments_search .= " AND gp.brand_color LIKE '%$colorEsc%'";
-        }
-
-        $sort = $params['sort'] ?? 'sku_desc';
-        $orderBy = "CAST(REGEXP_REPLACE(code, '[^0-9]', '') AS UNSIGNED) DESC";
-        
-        if ($sort === 'sku_asc') {
-            $orderBy = "CAST(REGEXP_REPLACE(code, '[^0-9]', '') AS UNSIGNED) ASC";
-        }
-
+        // 3. Fetch base active products from both tables
         $query = "
-            (SELECT p.product_id as id, p.product_name as name, p.product_code as code, 'jewellery' as type, p.sales_price as original_sales_price, p.rent_price as db_rent_price, p.deposit as db_deposit, p.price_source, p.availability, p.brand_name, p.size_avail, p.brand_color, p.product_image as main_image FROM product p WHERE 1=1 AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = p.product_code AND pin.product_id = p.product_id) $jewellery_search)
+            (SELECT p.product_id as id, p.product_name as name, p.product_code as code, 'jewellery' as type, p.sales_price as original_sales_price, p.rent_price as db_rent_price, p.deposit as db_deposit, p.price_source, p.availability, p.brand_name, p.size_avail, p.brand_color, p.product_image as main_image, p.categories_id, p.subcat_id, 0 as garment_id, 0 as product_for, p.featured FROM product p WHERE TRIM(IFNULL(p.product_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = p.product_code AND pin.product_id = p.product_id))
             UNION ALL
-            (SELECT gp.gproduct_id as id, gp.gproduct_name as name, gp.gproduct_code as code, 'garments' as type, gp.sales_price as original_sales_price, gp.rent_price as db_rent_price, gp.deposit as db_deposit, gp.price_source, gp.availability, gp.brand_name, gp.size_avail, gp.brand_color, gp.gproduct_image as main_image FROM garment_product gp WHERE 1=1 AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = gp.gproduct_code AND pin.gproduct_id = gp.gproduct_id) $garments_search)
-            ORDER BY $orderBy";
+            (SELECT gp.gproduct_id as id, gp.gproduct_name as name, gp.gproduct_code as code, 'garments' as type, gp.sales_price as original_sales_price, gp.rent_price as db_rent_price, gp.deposit as db_deposit, gp.price_source, gp.availability, gp.brand_name, gp.size_avail, gp.brand_color, gp.gproduct_image as main_image, 0 as categories_id, 0 as subcat_id, gp.garment_id, gp.product_for, gp.featured FROM garment_product gp WHERE TRIM(IFNULL(gp.gproduct_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = gp.gproduct_code AND pin.gproduct_id = gp.gproduct_id))
+            ORDER BY CAST(REGEXP_REPLACE(code, '[^0-9]', '') AS UNSIGNED) DESC";
 
         $result = $this->query($this->db, $query);
+        if (!$result) {
+            return null;
+        }
         $allProducts = $this->fetchAll($result);
-        
-        if (empty($allProducts)) {
-            $this->lastFilteredCount = 0;
-            return [];
-        }
 
-        // --- BATCH OPTIMIZATION START ---
-        $skus = array_unique(array_column($allProducts, 'code'));
-        $skuString = "'" . implode("','", array_map(function($s) { return mysqli_real_escape_string($this->db3, $s); }, $skus)) . "'";
-        
-        // Batch POS Data
+        // 4. Chunked batch POS & commission lookups (chunks of 450 SKUs)
         $posItems = [];
-        $pos_query = "SELECT name as sku, category, category_type, unit_price, quantity, cost_price FROM phppos_items WHERE name IN ($skuString)";
-        $pos_result = $this->query($this->db3, $pos_query);
-        while ($row = $this->fetchOne($pos_result)) {
-            $posItems[strtolower($row['sku'])] = $row;
-        }
-
-        // Batch Commissions
         $commissions = [];
-        $comm_query = "SELECT item_id as sku, SUM(CAST(REPLACE(commission_amt, ',', '') AS DECIMAL(10,2))) as total_comm
-                       FROM order_detail 
-                       WHERE item_id IN ($skuString)
-                       AND bill_id IN (SELECT bill_id FROM phppos_rent WHERE booking_status != 'Booked')
-                       GROUP BY item_id";
-        $comm_result = $this->query($this->db3, $comm_query);
-        while ($row = $this->fetchOne($comm_result)) {
-            $commissions[strtolower($row['sku'])] = (float)$row['total_comm'];
+        $skus = array_values(array_unique(array_filter(array_column($allProducts, 'code'))));
+        if ($this->db3 && !empty($skus)) {
+            foreach (array_chunk($skus, 450) as $skuChunk) {
+                $skuString = "'" . implode("','", array_map(function($s) { return mysqli_real_escape_string($this->db3, $s); }, $skuChunk)) . "'";
+                $pos_query = "SELECT name as sku, category, category_type, unit_price, quantity, cost_price FROM phppos_items WHERE name IN ($skuString)";
+                $pos_result = $this->query($this->db3, $pos_query);
+                if ($pos_result) {
+                    while ($row = $this->fetchOne($pos_result)) {
+                        $posItems[strtolower($row['sku'])] = $row;
+                    }
+                }
+                $comm_query = "SELECT item_id as sku, SUM(CAST(REPLACE(commission_amt, ',', '') AS DECIMAL(10,2))) as total_comm
+                               FROM order_detail
+                               WHERE item_id IN ($skuString)
+                               AND bill_id IN (SELECT bill_id FROM phppos_rent WHERE booking_status != 'Booked')
+                               GROUP BY item_id";
+                $comm_result = $this->query($this->db3, $comm_query);
+                if ($comm_result) {
+                    while ($row = $this->fetchOne($comm_result)) {
+                        $commissions[strtolower($row['sku'])] = (float)$row['total_comm'];
+                    }
+                }
+            }
         }
 
-        // Batch Images
+        // 5. Chunked batch image lookups (chunks of 350 items)
         $productImages = [];
         $productAllImages = [];
         $productMainImages = [];
-        $clauses = [];
         foreach ($allProducts as $p) {
-            $sku = mysqli_real_escape_string($this->db, $p['code']);
-            $id = (int)$p['id'];
-            $img_field = ($p['type'] === 'jewellery') ? 'product_id' : 'gproduct_id';
-            $clauses[] = "(pro_code = '$sku' AND $img_field = $id)";
             $productMainImages[strtolower($p['code'])] = trim($p['main_image'] ?? '', '/');
         }
-        
-        if (!empty($clauses)) {
-            $img_query = "SELECT pro_code, img_name, rank, id FROM product_images_new WHERE " . implode(' OR ', $clauses) . " ORDER BY rank ASC, id ASC";
-            $res = $this->query($this->db, $img_query);
-            $rawImagesBySku = [];
-            while ($row = $this->fetchOne($res)) { 
-                $lowerSku = strtolower($row['pro_code']);
-                $rawImagesBySku[$lowerSku][] = $row;
+
+        $rawImagesBySku = [];
+        foreach (array_chunk($allProducts, 350) as $pChunk) {
+            $clauses = [];
+            foreach ($pChunk as $p) {
+                $sku = mysqli_real_escape_string($this->db, $p['code']);
+                $id = (int)$p['id'];
+                $img_field = ($p['type'] === 'jewellery') ? 'product_id' : 'gproduct_id';
+                $clauses[] = "(pro_code = '$sku' AND $img_field = $id)";
             }
-
-            foreach ($rawImagesBySku as $lowerSku => $rows) {
-                $targetMain = $productMainImages[$lowerSku] ?? '';
-                // Sort so that the image matching targetMain is strictly first
-                usort($rows, function($a, $b) use ($targetMain) {
-                    $aClean = trim($a['img_name'] ?? '', '/');
-                    $bClean = trim($b['img_name'] ?? '', '/');
-                    $aIsMain = (!empty($targetMain) && $aClean === $targetMain) ? 1 : 0;
-                    $bIsMain = (!empty($targetMain) && $bClean === $targetMain) ? 1 : 0;
-                    if ($aIsMain !== $bIsMain) {
-                        return $bIsMain <=> $aIsMain;
-                    }
-                    $rA = (int)($a['rank'] ?? 0);
-                    $rB = (int)($b['rank'] ?? 0);
-                    if ($rA !== $rB) {
-                        return $rA <=> $rB;
-                    }
-                    return ((int)($a['id'] ?? 0)) <=> ((int)($b['id'] ?? 0));
-                });
-
-                $productAllImages[$lowerSku] = [];
-                foreach ($rows as $r) {
-                    $fullImg = "https://srishringarr.com/yn/uploads/" . ltrim($r['img_name'], '/');
-                    if (!isset($productImages[$lowerSku])) {
-                        $productImages[$lowerSku] = $r['img_name']; 
-                    }
-                    if (!in_array($fullImg, $productAllImages[$lowerSku])) {
-                        $productAllImages[$lowerSku][] = $fullImg;
+            if (!empty($clauses)) {
+                $img_query = "SELECT pro_code, img_name, rank, id FROM product_images_new WHERE " . implode(' OR ', $clauses) . " ORDER BY rank ASC, id ASC";
+                $res = $this->query($this->db, $img_query);
+                if ($res) {
+                    while ($row = $this->fetchOne($res)) {
+                        $lowerSku = strtolower($row['pro_code']);
+                        $rawImagesBySku[$lowerSku][] = $row;
                     }
                 }
+            }
+        }
 
-                // If targetMain is specified but wasn't in product_images_new, prepend it
-                if (!empty($targetMain)) {
-                    $mainUrl = "https://srishringarr.com/yn/uploads/" . $targetMain;
-                    $idx = array_search($mainUrl, $productAllImages[$lowerSku]);
-                    if ($idx !== false) {
-                        if ($idx > 0) {
-                            array_splice($productAllImages[$lowerSku], $idx, 1);
-                            array_unshift($productAllImages[$lowerSku], $mainUrl);
-                            $productImages[$lowerSku] = '/' . $targetMain;
-                        }
-                    } else {
+        foreach ($rawImagesBySku as $lowerSku => $rows) {
+            $targetMain = $productMainImages[$lowerSku] ?? '';
+            usort($rows, function($a, $b) use ($targetMain) {
+                $aClean = trim($a['img_name'] ?? '', '/');
+                $bClean = trim($b['img_name'] ?? '', '/');
+                $aIsMain = (!empty($targetMain) && $aClean === $targetMain) ? 1 : 0;
+                $bIsMain = (!empty($targetMain) && $bClean === $targetMain) ? 1 : 0;
+                if ($aIsMain !== $bIsMain) return $bIsMain <=> $aIsMain;
+                $rA = (int)($a['rank'] ?? 0);
+                $rB = (int)($b['rank'] ?? 0);
+                if ($rA !== $rB) return $rA <=> $rB;
+                return ((int)($a['id'] ?? 0)) <=> ((int)($b['id'] ?? 0));
+            });
+
+            $productAllImages[$lowerSku] = [];
+            foreach ($rows as $r) {
+                $fullImg = "https://srishringarr.com/yn/uploads/" . ltrim($r['img_name'], '/');
+                if (!isset($productImages[$lowerSku])) {
+                    $productImages[$lowerSku] = $r['img_name'];
+                }
+                if (!in_array($fullImg, $productAllImages[$lowerSku])) {
+                    $productAllImages[$lowerSku][] = $fullImg;
+                }
+            }
+
+            if (!empty($targetMain)) {
+                $mainUrl = "https://srishringarr.com/yn/uploads/" . $targetMain;
+                $idx = array_search($mainUrl, $productAllImages[$lowerSku]);
+                if ($idx !== false) {
+                    if ($idx > 0) {
+                        array_splice($productAllImages[$lowerSku], $idx, 1);
                         array_unshift($productAllImages[$lowerSku], $mainUrl);
                         $productImages[$lowerSku] = '/' . $targetMain;
                     }
+                } else {
+                    array_unshift($productAllImages[$lowerSku], $mainUrl);
+                    $productImages[$lowerSku] = '/' . $targetMain;
                 }
             }
         }
-        // --- BATCH OPTIMIZATION END ---
 
-        $filteredProducts = [];
+        // 6. Compute final in-stock product records
+        $items = [];
         foreach ($allProducts as $product) {
             $sku = $product['code'];
             $lowerSku = strtolower($sku);
             $pos_item = $posItems[$lowerSku] ?? null;
+            $quantity = (int)($pos_item['quantity'] ?? 0);
+            if ($quantity <= 0) {
+                continue;
+            }
+
             $comm_amt = $commissions[$lowerSku] ?? 0;
             $img_name = $productImages[$lowerSku] ?? null;
-            
+
             $product['images'] = $productAllImages[$lowerSku] ?? [];
             if (empty($product['images']) && $img_name) {
                 $product['images'][] = "https://srishringarr.com/yn/uploads/" . ltrim($img_name, '/');
@@ -221,35 +200,171 @@ class ProductModel extends Model {
             if (empty($product['images'])) {
                 $product['images'][] = 'https://srishringarr.com/static/images/default.jpg';
             }
-            
+
             $product['colors'] = $this->parseColors($product['brand_color'] ?? '');
             $product['details'] = $this->calculateDetailsWithBatchData($product, $pos_item, $comm_amt, $img_name);
-            
-            // Apply Discounts
             $this->discountService->applyDiscounts($product);
-            
-            $price = $product['details']['rent_price'];
-            $quantity = (int)($pos_item['quantity'] ?? 0);
-            
-            // Only show products that are currently in stock (quantity > 0 in POS)
-            if ($quantity > 0 && $price >= $minPrice && $price <= $maxPrice) {
-                $filteredProducts[] = $product;
+
+            $pcKey = $product['type'] . ':' . (int)$product['id'];
+            $product['_meta'] = [
+                'featured' => (int)($product['featured'] ?? 0),
+                'sku_num' => (int)preg_replace('/[^0-9]/', '', (string)$sku),
+                'categories_id' => (int)($product['categories_id'] ?? 0),
+                'subcat_id' => (int)($product['subcat_id'] ?? 0),
+                'garment_id' => (int)($product['garment_id'] ?? 0),
+                'product_for' => (int)($product['product_for'] ?? 0),
+                'pc_cats' => array_keys($pcMap[$pcKey]['cats'] ?? []),
+                'pc_subcats' => array_keys($pcMap[$pcKey]['subcats'] ?? []),
+            ];
+
+            unset($product['categories_id'], $product['subcat_id'], $product['garment_id'], $product['product_for'], $product['featured']);
+            $items[] = $product;
+        }
+
+        $snapshot = [
+            'generated_at' => time(),
+            'subcat_to_main' => $subcatToMain,
+            'main_to_subcats' => $mainToSubcats,
+            'items' => $items,
+        ];
+
+        $cacheDir = dirname(self::CATALOG_CACHE_FILE);
+        if (!is_dir($cacheDir)) {
+            @mkdir($cacheDir, 0755, true);
+        }
+        if (is_dir($cacheDir) && is_writable($cacheDir)) {
+            $tmpFile = self::CATALOG_CACHE_FILE . '.' . uniqid('tmp_', true);
+            $encoded = json_encode($snapshot, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            if ($encoded !== false && @file_put_contents($tmpFile, $encoded) !== false) {
+                @rename($tmpFile, self::CATALOG_CACHE_FILE);
+            } else {
+                @unlink($tmpFile);
             }
         }
 
-        // Apply PHP Sorting for Price
-        if ($sort === 'price_low' || $sort === 'price_asc') {
-            usort($filteredProducts, function($a, $b) {
-                return $a['details']['rent_price'] <=> $b['details']['rent_price'];
-            });
+        return $snapshot;
+    }
+
+    public function getProducts($params = []) {
+        $records_per_page = max(1, (int)($params['limit'] ?? 20));
+        $page = max(1, (int)($params['page'] ?? 1));
+        $offset = ($page - 1) * $records_per_page;
+        $search = trim((string)($params['search'] ?? ''));
+        $category_param = trim((string)($params['category'] ?? ''));
+        $minPrice = (float)($params['min_price'] ?? 0);
+        $maxPrice = (float)($params['max_price'] ?? 1000000);
+        $type_filter = trim((string)($params['type'] ?? ''));
+        $featured = !empty($params['featured']);
+        $color_param = trim((string)($params['color'] ?? $params['colors'] ?? ''));
+        $sort = trim((string)($params['sort'] ?? 'sku_desc'));
+        $forceRefresh = !empty($params['refresh']);
+
+        $snapshot = $this->getCatalogSnapshot($forceRefresh);
+        if (!$snapshot) {
+            $this->lastFilteredCount = 0;
+            return [];
+        }
+
+        $catType = '';
+        $catId = 0;
+        if ($category_param !== '' && strpos($category_param, ':') !== false) {
+            list($catType, $rawId) = explode(':', $category_param, 2);
+            $catId = (int)$rawId;
+        }
+        $subcatToMain = $snapshot['subcat_to_main'] ?? [];
+        $mainToSubcats = $snapshot['main_to_subcats'] ?? [];
+        $mainChildren = ($catType === 'jewel_main' || $catType === 'jewel_parent')
+            ? ($mainToSubcats[$catId] ?? [])
+            : [];
+
+        $filteredProducts = [];
+        foreach ($snapshot['items'] as $product) {
+            $meta = $product['_meta'] ?? [];
+            $pType = $product['type'] ?? '';
+
+            if ($type_filter === 'jewellery' && $pType !== 'jewellery') continue;
+            if ($type_filter === 'garments' && $pType !== 'garments') continue;
+            if ($featured && empty($meta['featured'])) continue;
+
+            if ($search !== '') {
+                $nameHit = stripos((string)$product['name'], $search) !== false;
+                $codeHit = stripos((string)$product['code'], $search) !== false;
+                if (!$nameHit && !$codeHit) continue;
+            }
+
+            if ($catType !== '' && $catId > 0) {
+                $pcCats = $meta['pc_cats'] ?? [];
+                $pcSubcats = $meta['pc_subcats'] ?? [];
+
+                if ($catType === 'garment') {
+                    if ($pType !== 'garments') continue;
+                    $match = ((int)($meta['garment_id'] ?? 0) === $catId)
+                        || ((int)($meta['product_for'] ?? 0) === $catId)
+                        || in_array($catId, $pcCats, true)
+                        || in_array($catId, $pcSubcats, true);
+                    if (!$match) continue;
+                } elseif ($catType === 'jewel_main' || $catType === 'jewel_parent') {
+                    if ($pType !== 'jewellery') continue;
+                    $pCat = (int)($meta['categories_id'] ?? 0);
+                    $pSub = (int)($meta['subcat_id'] ?? 0);
+                    $match = ($pCat === $catId)
+                        || ($pSub === $catId)
+                        || isset($mainChildren[$pSub])
+                        || (isset($subcatToMain[$catId]) && (int)$subcatToMain[$catId] === $pCat)
+                        || in_array($catId, $pcCats, true)
+                        || in_array($catId, $pcSubcats, true);
+                    if (!$match) {
+                        foreach ($pcSubcats as $ps) {
+                            if (isset($mainChildren[$ps])) { $match = true; break; }
+                        }
+                    }
+                    if (!$match && isset($subcatToMain[$catId])) {
+                        $parentOfCat = (int)$subcatToMain[$catId];
+                        if (in_array($parentOfCat, $pcCats, true)) $match = true;
+                    }
+                    if (!$match) continue;
+                } elseif ($catType === 'jewel_sub' || $catType === 'jewel_child') {
+                    if ($pType !== 'jewellery') continue;
+                    $pCat = (int)($meta['categories_id'] ?? 0);
+                    $pSub = (int)($meta['subcat_id'] ?? 0);
+                    $match = ($pSub === $catId)
+                        || ($pCat === $catId)
+                        || in_array($catId, $pcSubcats, true)
+                        || in_array($catId, $pcCats, true);
+                    if (!$match) continue;
+                }
+            }
+
+            if ($color_param !== '' && stripos((string)($product['brand_color'] ?? ''), $color_param) === false) {
+                continue;
+            }
+
+            $price = (float)($product['details']['rent_price'] ?? 0);
+            if ($price < $minPrice || $price > $maxPrice) {
+                continue;
+            }
+
+            $filteredProducts[] = $product;
+        }
+
+        if ($sort === 'sku_asc') {
+            usort($filteredProducts, fn($a, $b) => ($a['_meta']['sku_num'] ?? 0) <=> ($b['_meta']['sku_num'] ?? 0));
+        } elseif ($sort === 'price_low' || $sort === 'price_asc') {
+            usort($filteredProducts, fn($a, $b) => ($a['details']['rent_price'] ?? 0) <=> ($b['details']['rent_price'] ?? 0));
         } elseif ($sort === 'price_high' || $sort === 'price_desc') {
-            usort($filteredProducts, function($a, $b) {
-                return $b['details']['rent_price'] <=> $a['details']['rent_price'];
-            });
+            usort($filteredProducts, fn($a, $b) => ($b['details']['rent_price'] ?? 0) <=> ($a['details']['rent_price'] ?? 0));
+        } elseif ($sort === 'name_asc') {
+            usort($filteredProducts, fn($a, $b) => strcasecmp((string)$a['name'], (string)$b['name']));
+        } elseif ($sort === 'name_desc') {
+            usort($filteredProducts, fn($a, $b) => strcasecmp((string)$b['name'], (string)$a['name']));
         }
 
         $this->lastFilteredCount = count($filteredProducts);
-        return array_slice($filteredProducts, $offset, $records_per_page);
+        $slice = array_slice($filteredProducts, $offset, $records_per_page);
+        foreach ($slice as &$item) {
+            unset($item['_meta']);
+        }
+        return $slice;
     }
 
     private function calculateDetailsWithBatchData($product, $pos_item, $commissionAmount, $imageName = null) {
