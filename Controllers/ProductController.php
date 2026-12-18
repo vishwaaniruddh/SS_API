@@ -23,6 +23,9 @@ class ProductController extends Controller {
             'sort' => isset($_GET['sort']) ? $_GET['sort'] : 'sku_desc',
             'type' => isset($_GET['type']) ? $_GET['type'] : '',
             'color' => isset($_GET['color']) ? $_GET['color'] : (isset($_GET['colors']) ? $_GET['colors'] : ''),
+            'mode' => isset($_GET['mode']) ? $_GET['mode'] : '',
+            'occasion' => isset($_GET['occasion']) ? $_GET['occasion'] : '',
+            'size' => isset($_GET['size']) ? $_GET['size'] : '',
             'refresh' => !empty($_GET['refresh']),
         ];
 

@@ -70,9 +70,9 @@ class ProductModel extends Model {
 
         // 3. Fetch base active products from both tables
         $query = "
-            (SELECT p.product_id as id, p.product_name as name, p.product_code as code, 'jewellery' as type, p.sales_price as original_sales_price, p.rent_price as db_rent_price, p.deposit as db_deposit, p.price_source, p.availability, p.brand_name, p.size_avail, p.brand_color, p.product_image as main_image, p.categories_id, p.subcat_id, 0 as garment_id, 0 as product_for, p.featured FROM product p WHERE TRIM(IFNULL(p.product_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = p.product_code AND pin.product_id = p.product_id))
+            (SELECT p.product_id as id, p.product_name as name, p.product_code as code, 'jewellery' as type, p.sales_price as original_sales_price, p.rent_price as db_rent_price, p.deposit as db_deposit, p.price_source, p.availability, p.brand_name, p.size_avail, p.brand_color, p.product_image as main_image, p.product_desc as raw_desc, p.categories_id, p.subcat_id, 0 as garment_id, 0 as product_for, p.featured FROM product p WHERE TRIM(IFNULL(p.product_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = p.product_code AND pin.product_id = p.product_id))
             UNION ALL
-            (SELECT gp.gproduct_id as id, gp.gproduct_name as name, gp.gproduct_code as code, 'garments' as type, gp.sales_price as original_sales_price, gp.rent_price as db_rent_price, gp.deposit as db_deposit, gp.price_source, gp.availability, gp.brand_name, gp.size_avail, gp.brand_color, gp.gproduct_image as main_image, 0 as categories_id, 0 as subcat_id, gp.garment_id, gp.product_for, gp.featured FROM garment_product gp WHERE TRIM(IFNULL(gp.gproduct_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = gp.gproduct_code AND pin.gproduct_id = gp.gproduct_id))
+            (SELECT gp.gproduct_id as id, gp.gproduct_name as name, gp.gproduct_code as code, 'garments' as type, gp.sales_price as original_sales_price, gp.rent_price as db_rent_price, gp.deposit as db_deposit, gp.price_source, gp.availability, gp.brand_name, gp.size_avail, gp.brand_color, gp.gproduct_image as main_image, gp.gproduct_desc as raw_desc, 0 as categories_id, 0 as subcat_id, gp.garment_id, gp.product_for, gp.featured FROM garment_product gp WHERE TRIM(IFNULL(gp.gproduct_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = gp.gproduct_code AND pin.gproduct_id = gp.gproduct_id))
             ORDER BY CAST(REGEXP_REPLACE(code, '[^0-9]', '') AS UNSIGNED) DESC";
 
         $result = $this->query($this->db, $query);
@@ -206,6 +206,9 @@ class ProductModel extends Model {
             $this->discountService->applyDiscounts($product);
 
             $pcKey = $product['type'] . ':' . (int)$product['id'];
+            $descPlain = trim((string)preg_replace('/\s+/', ' ', strip_tags((string)($product['raw_desc'] ?? ''))));
+            $searchText = strtolower(trim($product['name'] . ' ' . $sku . ' ' . ($product['brand_color'] ?? '') . ' ' . substr($descPlain, 0, 500)));
+
             $product['_meta'] = [
                 'featured' => (int)($product['featured'] ?? 0),
                 'sku_num' => (int)preg_replace('/[^0-9]/', '', (string)$sku),
@@ -215,9 +218,11 @@ class ProductModel extends Model {
                 'product_for' => (int)($product['product_for'] ?? 0),
                 'pc_cats' => array_keys($pcMap[$pcKey]['cats'] ?? []),
                 'pc_subcats' => array_keys($pcMap[$pcKey]['subcats'] ?? []),
+                'search_text' => $searchText,
+                'size_clean' => strtolower(trim((string)($product['size_avail'] ?? ''))),
             ];
 
-            unset($product['categories_id'], $product['subcat_id'], $product['garment_id'], $product['product_for'], $product['featured']);
+            unset($product['categories_id'], $product['subcat_id'], $product['garment_id'], $product['product_for'], $product['featured'], $product['raw_desc']);
             $items[] = $product;
         }
 
@@ -256,8 +261,19 @@ class ProductModel extends Model {
         $type_filter = trim((string)($params['type'] ?? ''));
         $featured = !empty($params['featured']);
         $color_param = trim((string)($params['color'] ?? $params['colors'] ?? ''));
+        $mode_param = strtolower(trim((string)($params['mode'] ?? ''))); // '' | 'rent' | 'buy'
+        $occasion_param = strtolower(trim((string)($params['occasion'] ?? ''))); // '' | 'bridal' | 'haldi' | 'mehendi' | 'sangeet' | 'reception'
+        $size_param = strtolower(trim((string)($params['size'] ?? '')));
         $sort = trim((string)($params['sort'] ?? 'sku_desc'));
         $forceRefresh = !empty($params['refresh']);
+
+        $occasionPatterns = [
+            'bridal' => '/\b(bridal|wedding|lehenga|kundan|polki|vilandi|mathapatti|tikka|hath\s*phool|dulhan|red|maroon|crimson|ruby)\b/i',
+            'haldi' => '/\b(haldi|yellow|mustard|lemon|floral|pearl|gold|antique\s*gold|pastel)\b/i',
+            'mehendi' => '/\b(mehendi|mehndi|green|mint|emerald|pistachio|rama|indo[\s-]*western|peplum)\b/i',
+            'sangeet' => '/\b(sangeet|cocktail|party|sequin|shimmer|american\s*diamond|diamond|rose\s*gold|silver|gown|indo[\s-]*western)\b/i',
+            'reception' => '/\b(reception|evening\s*gown|trail\s*gown|gown|party|cocktail|american\s*diamond|emerald|navy|ruby|wine)\b/i',
+        ];
 
         $snapshot = $this->getCatalogSnapshot($forceRefresh);
         if (!$snapshot) {
@@ -339,7 +355,36 @@ class ProductModel extends Model {
                 continue;
             }
 
-            $price = (float)($product['details']['rent_price'] ?? 0);
+            // Mode filter: Rent vs Buy
+            $availMode = strtolower((string)($product['details']['availability'] ?? $product['availability'] ?? 'both'));
+            if ($mode_param === 'rent') {
+                if ($availMode === 'sell' || (float)($product['details']['rent_price'] ?? 0) <= 0) continue;
+            } elseif ($mode_param === 'buy') {
+                if ($availMode === 'rent' || (float)($product['details']['sale_price'] ?? 0) <= 0) continue;
+            }
+
+            // Occasion filter (matches curated wedding function keywords, colors & silhouettes)
+            if ($occasion_param !== '' && isset($occasionPatterns[$occasion_param])) {
+                $haystack = $meta['search_text'] ?? strtolower((string)$product['name'] . ' ' . ($product['brand_color'] ?? ''));
+                if (!preg_match($occasionPatterns[$occasion_param], $haystack)) {
+                    continue;
+                }
+            }
+
+            // Size filter (supports exact match or numeric range like "34 to 38")
+            if ($size_param !== '') {
+                $sClean = $meta['size_clean'] ?? strtolower(trim((string)($product['size_avail'] ?? '')));
+                if ($sClean === '' || $sClean === 'na') continue;
+                if (is_numeric($size_param) && preg_match('/^(\d+)\s*(?:to|-)\s*(\d+)$/', $sClean, $sm)) {
+                    $szNum = (int)$size_param;
+                    if ($szNum < (int)$sm[1] || $szNum > (int)$sm[2]) continue;
+                } elseif (strpos($sClean, $size_param) === false) {
+                    continue;
+                }
+            }
+
+            $priceField = ($mode_param === 'buy') ? 'sale_price' : 'rent_price';
+            $price = (float)($product['details'][$priceField] ?? 0);
             if ($price < $minPrice || $price > $maxPrice) {
                 continue;
             }
@@ -347,12 +392,13 @@ class ProductModel extends Model {
             $filteredProducts[] = $product;
         }
 
+        $sortPriceField = ($mode_param === 'buy') ? 'sale_price' : 'rent_price';
         if ($sort === 'sku_asc') {
             usort($filteredProducts, fn($a, $b) => ($a['_meta']['sku_num'] ?? 0) <=> ($b['_meta']['sku_num'] ?? 0));
         } elseif ($sort === 'price_low' || $sort === 'price_asc') {
-            usort($filteredProducts, fn($a, $b) => ($a['details']['rent_price'] ?? 0) <=> ($b['details']['rent_price'] ?? 0));
+            usort($filteredProducts, fn($a, $b) => ($a['details'][$sortPriceField] ?? 0) <=> ($b['details'][$sortPriceField] ?? 0));
         } elseif ($sort === 'price_high' || $sort === 'price_desc') {
-            usort($filteredProducts, fn($a, $b) => ($b['details']['rent_price'] ?? 0) <=> ($a['details']['rent_price'] ?? 0));
+            usort($filteredProducts, fn($a, $b) => ($b['details'][$sortPriceField] ?? 0) <=> ($a['details'][$sortPriceField] ?? 0));
         } elseif ($sort === 'name_asc') {
             usort($filteredProducts, fn($a, $b) => strcasecmp((string)$a['name'], (string)$b['name']));
         } elseif ($sort === 'name_desc') {
