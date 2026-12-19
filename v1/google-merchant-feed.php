@@ -126,10 +126,10 @@ function gmc_filter_and_sort_images(array $urls, string $origin, string $uploads
         }
         $w = (int)$sz[0];
         $h = (int)$sz[1];
-        if ($w < 250 || $h < 250) {
+        if ($w < 500 || $h < 500) {
             continue;
         }
-        $valid[] = ['url' => $url, 'area' => $w * $h];
+        $valid[] = ['url' => str_replace(' ', '%20', $url), 'area' => $w * $h];
     }
 
     if (empty($valid)) {
@@ -310,6 +310,7 @@ foreach ($products as $p) {
     $comm = $commissions[$lowerSku] ?? 0.0;
     $mrp = (float)($pos['unit_price'] ?? 0);
     $qty = $pos ? (int)($pos['quantity'] ?? 0) : 1; // If POS unavailable, keep item eligible unless explicitly 0
+    if ($qty <= 0) continue; // Exclude out-of-stock products from Google Merchant Center
 
     // Images
     $imgKey = $type . ':' . $id;
@@ -328,7 +329,7 @@ foreach ($products as $p) {
     }
     if (empty($imgs)) continue; // GMC requires a valid product image
     $imgs = gmc_filter_and_sort_images($imgs, $SITE_ORIGIN, $UPLOADS_FS_ROOT, $HAS_LIVE_UPLOADS);
-    if (empty($imgs)) continue; // Skip broken 404 or <250x250 images on live host
+    if (empty($imgs)) continue; // Skip broken 404 or <500x500 images on live host
 
     // Sale price calculation matching ProductModel::calculateDetailsWithBatchData
     $priceSource = $p['price_source'] ?? 'pos';
