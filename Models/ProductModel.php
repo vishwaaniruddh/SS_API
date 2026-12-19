@@ -721,9 +721,66 @@ class ProductModel extends Model {
 
             // Apply Discounts
             $this->discountService->applyDiscounts($product);
+
+            // Live booked rental date ranges from POS (phppos_rent) and Web Storefront (order_items)
+            $product['booked_ranges'] = $this->getBookedRanges($id, (string)$sku, $type);
         }
 
         return $product;
+    }
+
+    private function getBookedRanges(int $productId, string $sku, string $type): array {
+        $ranges = [];
+        $today = date('Y-m-d');
+        $escSku = mysqli_real_escape_string($this->db3 ?: $this->db, $sku);
+
+        if ($this->db3 && $sku !== '') {
+            $posQ = "SELECT
+                        COALESCE(NULLIF(CAST(od.pickup_date AS CHAR), '0000-00-00'), NULLIF(CAST(pr.pick_date AS CHAR), '0000-00-00')) AS start_d,
+                        COALESCE(NULLIF(CAST(od.return_date AS CHAR), '0000-00-00'), NULLIF(CAST(pr.delivery_date AS CHAR), '0000-00-00')) AS end_d
+                     FROM order_detail od
+                     INNER JOIN phppos_rent pr ON pr.bill_id = od.bill_id
+                     WHERE LOWER(TRIM(od.item_id)) = LOWER(TRIM('$escSku'))
+                       AND pr.booking_status = 'Booked'
+                     ORDER BY start_d ASC";
+            $posRes = @mysqli_query($this->db3, $posQ);
+            if ($posRes) {
+                while ($r = mysqli_fetch_assoc($posRes)) {
+                    $s = trim((string)($r['start_d'] ?? ''));
+                    $e = trim((string)($r['end_d'] ?? ''));
+                    if ($s !== '' && $e !== '' && $e >= $today && $s <= $e) {
+                        $ranges[] = ['start' => $s, 'end' => $e];
+                    }
+                }
+            }
+        }
+
+        if ($this->db) {
+            $escSkuDb = mysqli_real_escape_string($this->db, $sku);
+            $escType = mysqli_real_escape_string($this->db, $type);
+            $skuCond = $sku !== '' ? "(LOWER(TRIM(oi.sku)) = LOWER(TRIM('$escSkuDb')) OR (oi.product_id = $productId AND oi.product_type = '$escType'))" : "(oi.product_id = $productId AND oi.product_type = '$escType')";
+            $webQ = "SELECT CAST(oi.start_date AS CHAR) AS start_d, CAST(oi.end_date AS CHAR) AS end_d
+                     FROM order_items oi
+                     INNER JOIN Order_ent oe ON oe.id = oi.order_id
+                     WHERE $skuCond
+                       AND oi.booking_type = 'rent'
+                       AND oi.start_date IS NOT NULL
+                       AND oi.end_date IS NOT NULL
+                       AND oi.end_date >= '$today'
+                       AND LOWER(IFNULL(oe.status, '')) NOT IN ('cancelled', 'failed', 'refunded')";
+            $webRes = @mysqli_query($this->db, $webQ);
+            if ($webRes) {
+                while ($r = mysqli_fetch_assoc($webRes)) {
+                    $s = trim((string)($r['start_d'] ?? ''));
+                    $e = trim((string)($r['end_d'] ?? ''));
+                    if ($s !== '' && $e !== '' && $s !== '0000-00-00' && $e !== '0000-00-00' && $s <= $e) {
+                        $ranges[] = ['start' => $s, 'end' => $e];
+                    }
+                }
+            }
+        }
+
+        return $ranges;
     }
 
     public function getProductBySku($sku) {
