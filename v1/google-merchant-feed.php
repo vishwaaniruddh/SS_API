@@ -58,7 +58,7 @@ if ($db3) {
 
 $SITE_ORIGIN = 'https://srishringarr.com';
 $UPLOADS_FS_ROOT = realpath(__DIR__ . '/../../yn/uploads') ?: '';
-$HAS_LIVE_UPLOADS = ($UPLOADS_FS_ROOT !== '' && is_dir($UPLOADS_FS_ROOT) && !empty(glob($UPLOADS_FS_ROOT . '/20*', GLOB_ONLYDIR)));
+$HAS_LIVE_UPLOADS = ($UPLOADS_FS_ROOT !== '' && is_dir($UPLOADS_FS_ROOT) && count((array)glob($UPLOADS_FS_ROOT . '/20*', GLOB_ONLYDIR)) >= 3);
 $discountService = new DiscountService();
 
 function gmc_slugify(string $text): string {
