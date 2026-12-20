@@ -1,0 +1,4 @@
+# Keep API endpoints fetchable by Googlebot for SPA rendering, while preventing JSON endpoints from appearing in Search results.
+<IfModule mod_headers.c>
+  Header always set X-Robots-Tag "noindex, nofollow"
+</IfModule>
