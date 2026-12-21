@@ -124,14 +124,29 @@ $pageType = trim((string)($_GET['page_type'] ?? 'page'));
 $slug = trim((string)($_GET['slug'] ?? ''));
 
 if ($slug !== '') {
-    $stmt = mysqli_prepare($db, "SELECT page_type, entity_id, url_slug, meta_title, meta_description, meta_keywords, focus_keyword, seo_score, updated_at FROM seo_meta WHERE page_type = ? AND url_slug = ? LIMIT 1");
-    mysqli_stmt_bind_param($stmt, "ss", $pageType, $slug);
+    $normSlash = '/' . ltrim($slug, '/');
+    if ($normSlash === '/index.php') $normSlash = '/';
+    $noSlash = ltrim($normSlash, '/');
+    $altSlug = ($normSlash === '/') ? 'index.php' : (($normSlash === '/how-it-works') ? 'how-it-works.php' : $noSlash);
+
+    // Search across category/page/static first by canonical slug variants, then exact page_type match
+    $stmt = mysqli_prepare($db, "SELECT * FROM seo_meta WHERE (url_slug IN (?, ?, ?) AND page_type IN ('category','page','static')) OR (page_type = ? AND url_slug = ?) ORDER BY CASE WHEN url_slug = ? THEN 0 WHEN page_type = ? THEN 1 ELSE 2 END, updated_at DESC LIMIT 1");
+    mysqli_stmt_bind_param($stmt, "sssssss", $normSlash, $noSlash, $altSlug, $pageType, $slug, $normSlash, $pageType);
     mysqli_stmt_execute($stmt);
     $res = mysqli_stmt_get_result($stmt);
     $meta = $res ? mysqli_fetch_assoc($res) : null;
     mysqli_stmt_close($stmt);
 
-    echo json_encode(['status' => 'success', 'data' => $meta ?: null], JSON_UNESCAPED_UNICODE);
+    if ($meta) {
+        $faqsParsed = [];
+        if (!empty($meta['faqs_json'])) {
+            $dec = json_decode((string)$meta['faqs_json'], true);
+            if (is_array($dec)) $faqsParsed = $dec;
+        }
+        $meta['faqs'] = $faqsParsed;
+    }
+
+    echo json_encode(['status' => 'success', 'data' => $meta ?: null], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
 
@@ -145,7 +160,7 @@ if ($cRes) {
 }
 
 $pages = [];
-$pRes = @mysqli_query($db, "SELECT page_type, url_slug, meta_title, meta_description, meta_keywords, focus_keyword, seo_score FROM seo_meta WHERE page_type IN ('page','category','blog') ORDER BY updated_at DESC LIMIT 50");
+$pRes = @mysqli_query($db, "SELECT * FROM seo_meta WHERE page_type IN ('page','category','blog','static') ORDER BY updated_at DESC LIMIT 60");
 if ($pRes) {
     while ($r = mysqli_fetch_assoc($pRes)) {
         $pages[] = $r;
@@ -158,4 +173,4 @@ echo json_encode([
         'config' => $configs,
         'pages' => $pages,
     ],
-], JSON_UNESCAPED_UNICODE);
+], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
