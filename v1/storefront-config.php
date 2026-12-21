@@ -19,19 +19,19 @@ require_once __DIR__ . '/../config.php';
 @restore_exception_handler();
 
 header('Content-Type: application/json; charset=UTF-8');
-header('Cache-Control: public, max-age=120');
+header('Cache-Control: no-cache, must-revalidate');
 
 global $con;
 
 $defaults = [
     'theme_mode' => 'dark',
-    'whatsapp_number' => '919892971069',
+    'whatsapp_number' => '917400413163',
     'whatsapp_btn_label' => 'Inquire on WhatsApp',
     'whatsapp_product_message' => 'Hello Sri Shringarr Fashion Studio, I am interested in "{product_name}" (SKU: {sku}, {price}). Link: {product_url}',
     'whatsapp_floating_message' => 'Hi Sri Shringarr Studio! I would like to inquire about bridal outfits, jewellery rentals, or booking a studio trial.',
-    'store_phone' => '+91-9892971069',
+    'store_phone' => '+91-7400413163',
     'store_email' => 'support@srishringarr.com',
-    'store_hours' => 'Mon-Sat 11:00 AM - 8:00 PM',
+    'store_hours' => 'Tue-Sun 11:00 AM - 8:00 PM (Closed Monday)',
     'store_address' => 'Shyamkamal Building B/1, Office No. 104, 1st Floor, Agarwal Market, Vile Parle East, Mumbai - 400057',
     'meta_pixel_id' => '',
     'google_ads_id' => '',
@@ -43,6 +43,22 @@ $activeOffer = null;
 
 if ($con) {
     mysqli_set_charset($con, 'utf8mb4');
+    @mysqli_query($con, "CREATE TABLE IF NOT EXISTS site_settings (
+        setting_key VARCHAR(100) PRIMARY KEY,
+        setting_value TEXT,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // Ensure core configurable keys exist so admin UI controls live storefront immediately
+    $seedStmt = @mysqli_prepare($con, "INSERT IGNORE INTO site_settings (setting_key, setting_value) VALUES (?, ?)");
+    if ($seedStmt) {
+        foreach (['whatsapp_number', 'whatsapp_btn_label', 'whatsapp_product_message', 'whatsapp_floating_message', 'store_phone', 'store_hours', 'store_email', 'store_address'] as $sk) {
+            $sv = $defaults[$sk];
+            mysqli_stmt_bind_param($seedStmt, "ss", $sk, $sv);
+            @mysqli_stmt_execute($seedStmt);
+        }
+        mysqli_stmt_close($seedStmt);
+    }
     $keyList = "'" . implode("','", array_map(fn($k) => mysqli_real_escape_string($con, $k), $allowedKeys)) . "'";
     $res = @mysqli_query($con, "SELECT setting_key, setting_value FROM site_settings WHERE setting_key IN ($keyList)");
     if ($res) {
