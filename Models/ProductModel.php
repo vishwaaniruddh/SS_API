@@ -6,6 +6,7 @@ use API\Core\Model;
 class ProductModel extends Model {
     
     private const CATALOG_CACHE_FILE = __DIR__ . '/../cache/catalog_all_v1.json';
+    private const CATALOG_CACHE_VERSION = 2;
     private const CATALOG_CACHE_TTL = 900; // 15 minutes
 
     private $discountService;
@@ -27,7 +28,12 @@ class ProductModel extends Model {
             $raw = @file_get_contents($cacheFile);
             if ($raw !== false) {
                 $decoded = json_decode($raw, true);
-                if (is_array($decoded) && isset($decoded['items']) && is_array($decoded['items'])) {
+                if (
+                    is_array($decoded)
+                    && (int)($decoded['schema_version'] ?? 0) === self::CATALOG_CACHE_VERSION
+                    && isset($decoded['items'])
+                    && is_array($decoded['items'])
+                ) {
                     return $decoded;
                 }
             }
@@ -35,10 +41,26 @@ class ProductModel extends Model {
         return $this->buildCatalogSnapshot();
     }
 
+    private function toLowerUtf8(string $value): string {
+        return function_exists('mb_strtolower') ? mb_strtolower($value, 'UTF-8') : strtolower($value);
+    }
+
+    private function containsUtf8(string $haystack, string $needle): bool {
+        if ($needle === '') {
+            return true;
+        }
+        return function_exists('mb_stripos')
+            ? mb_stripos($haystack, $needle, 0, 'UTF-8') !== false
+            : stripos($haystack, $needle) !== false;
+    }
+
     private function buildCatalogSnapshot(): ?array {
         if (!$this->db) {
             return null;
         }
+
+        // Ensure multilingual SEO keywords (e.g. Hindi/Marathi/Gujarati in seo_meta) read cleanly as UTF-8
+        @mysqli_set_charset($this->db, 'utf8mb4');
 
         // 1. Load subcat1 mapping (tiny lookup table)
         $subcatToMain = [];
@@ -70,9 +92,9 @@ class ProductModel extends Model {
 
         // 3. Fetch base active products from both tables
         $query = "
-            (SELECT p.product_id as id, p.product_name as name, p.product_code as code, 'jewellery' as type, p.sales_price as original_sales_price, p.rent_price as db_rent_price, p.deposit as db_deposit, p.price_source, p.availability, p.brand_name, p.size_avail, p.brand_color, p.product_image as main_image, p.product_desc as raw_desc, p.categories_id, p.subcat_id, 0 as garment_id, 0 as product_for, p.featured FROM product p WHERE TRIM(IFNULL(p.product_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = p.product_code AND pin.product_id = p.product_id))
+            (SELECT p.product_id as id, p.product_name as name, p.product_code as code, 'jewellery' as type, p.sales_price as original_sales_price, p.rent_price as db_rent_price, p.deposit as db_deposit, p.price_source, p.availability, p.brand_name, p.size_avail, p.brand_color, p.product_image as main_image, p.product_desc as raw_desc, COALESCE(p.meta_keywords, '') as meta_keywords, COALESCE(p.ss_seo_keywords, '') as ss_seo_keywords, p.categories_id, p.subcat_id, 0 as garment_id, 0 as product_for, p.featured FROM product p WHERE TRIM(IFNULL(p.product_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = p.product_code AND pin.product_id = p.product_id))
             UNION ALL
-            (SELECT gp.gproduct_id as id, gp.gproduct_name as name, gp.gproduct_code as code, 'garments' as type, gp.sales_price as original_sales_price, gp.rent_price as db_rent_price, gp.deposit as db_deposit, gp.price_source, gp.availability, gp.brand_name, gp.size_avail, gp.brand_color, gp.gproduct_image as main_image, gp.gproduct_desc as raw_desc, 0 as categories_id, 0 as subcat_id, gp.garment_id, gp.product_for, gp.featured FROM garment_product gp WHERE TRIM(IFNULL(gp.gproduct_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = gp.gproduct_code AND pin.gproduct_id = gp.gproduct_id))
+            (SELECT gp.gproduct_id as id, gp.gproduct_name as name, gp.gproduct_code as code, 'garments' as type, gp.sales_price as original_sales_price, gp.rent_price as db_rent_price, gp.deposit as db_deposit, gp.price_source, gp.availability, gp.brand_name, gp.size_avail, gp.brand_color, gp.gproduct_image as main_image, gp.gproduct_desc as raw_desc, COALESCE(gp.meta_keywords, '') as meta_keywords, COALESCE(gp.ss_seo_keywords, '') as ss_seo_keywords, 0 as categories_id, 0 as subcat_id, gp.garment_id, gp.product_for, gp.featured FROM garment_product gp WHERE TRIM(IFNULL(gp.gproduct_name, '')) <> '' AND EXISTS (SELECT 1 FROM product_images_new pin WHERE pin.pro_code = gp.gproduct_code AND pin.gproduct_id = gp.gproduct_id))
             ORDER BY CAST(REGEXP_REPLACE(code, '[^0-9]', '') AS UNSIGNED) DESC";
 
         $result = $this->query($this->db, $query);
@@ -80,6 +102,23 @@ class ProductModel extends Model {
             return null;
         }
         $allProducts = $this->fetchAll($result);
+
+        // 3b. Batch-load seo_meta keywords & focus_keyword (covers multilingual UTF-8 keywords)
+        $seoMetaKeywords = [];
+        $smRes = @mysqli_query($this->db, "SELECT page_type, entity_id, meta_keywords, focus_keyword FROM seo_meta WHERE page_type IN ('product', 'garment') AND entity_id IS NOT NULL");
+        if ($smRes) {
+            while ($sm = mysqli_fetch_assoc($smRes)) {
+                $smType = ($sm['page_type'] === 'garment') ? 'garments' : 'jewellery';
+                $smId = (int)$sm['entity_id'];
+                $kwParts = array_filter([
+                    trim((string)($sm['focus_keyword'] ?? '')),
+                    trim((string)($sm['meta_keywords'] ?? '')),
+                ]);
+                if (!empty($kwParts)) {
+                    $seoMetaKeywords[$smType . ':' . $smId] = implode(' ', $kwParts);
+                }
+            }
+        }
 
         // 4. Chunked batch POS & commission lookups (chunks of 450 SKUs)
         $posItems = [];
@@ -207,7 +246,14 @@ class ProductModel extends Model {
 
             $pcKey = $product['type'] . ':' . (int)$product['id'];
             $descPlain = trim((string)preg_replace('/\s+/', ' ', strip_tags((string)($product['raw_desc'] ?? ''))));
-            $searchText = strtolower(trim($product['name'] . ' ' . $sku . ' ' . ($product['brand_color'] ?? '') . ' ' . substr($descPlain, 0, 500)));
+            $keywordsRaw = trim(implode(' ', array_filter([
+                (string)($product['meta_keywords'] ?? ''),
+                (string)($product['ss_seo_keywords'] ?? ''),
+                (string)($seoMetaKeywords[$pcKey] ?? ''),
+            ])));
+            $keywordsPlain = trim((string)preg_replace('/[\s,;|]+/u', ' ', $keywordsRaw));
+            $keywordsLower = $this->toLowerUtf8($keywordsPlain);
+            $searchText = $this->toLowerUtf8(trim($product['name'] . ' ' . $sku . ' ' . ($product['brand_color'] ?? '') . ' ' . substr($descPlain, 0, 500) . ' ' . $keywordsPlain));
 
             $product['_meta'] = [
                 'featured' => (int)($product['featured'] ?? 0),
@@ -218,15 +264,17 @@ class ProductModel extends Model {
                 'product_for' => (int)($product['product_for'] ?? 0),
                 'pc_cats' => array_keys($pcMap[$pcKey]['cats'] ?? []),
                 'pc_subcats' => array_keys($pcMap[$pcKey]['subcats'] ?? []),
+                'keywords_text' => $keywordsLower,
                 'search_text' => $searchText,
                 'size_clean' => strtolower(trim((string)($product['size_avail'] ?? ''))),
             ];
 
-            unset($product['categories_id'], $product['subcat_id'], $product['garment_id'], $product['product_for'], $product['featured'], $product['raw_desc']);
+            unset($product['categories_id'], $product['subcat_id'], $product['garment_id'], $product['product_for'], $product['featured'], $product['raw_desc'], $product['meta_keywords'], $product['ss_seo_keywords']);
             $items[] = $product;
         }
 
         $snapshot = [
+            'schema_version' => self::CATALOG_CACHE_VERSION,
             'generated_at' => time(),
             'subcat_to_main' => $subcatToMain,
             'main_to_subcats' => $mainToSubcats,
@@ -293,6 +341,12 @@ class ProductModel extends Model {
             ? ($mainToSubcats[$catId] ?? [])
             : [];
 
+        $searchRawLower = $this->toLowerUtf8($search);
+        $searchNormalized = trim((string)preg_replace('/[\s,;|]+/u', ' ', $searchRawLower));
+        $searchTokens = $searchNormalized !== ''
+            ? array_values(array_unique(array_filter(explode(' ', $searchNormalized), static fn($t) => $t !== '')))
+            : [];
+
         $filteredProducts = [];
         foreach ($snapshot['items'] as $product) {
             $meta = $product['_meta'] ?? [];
@@ -302,10 +356,45 @@ class ProductModel extends Model {
             if ($type_filter === 'garments' && $pType !== 'garments') continue;
             if ($featured && empty($meta['featured'])) continue;
 
-            if ($search !== '') {
-                $nameHit = stripos((string)$product['name'], $search) !== false;
-                $codeHit = stripos((string)$product['code'], $search) !== false;
-                if (!$nameHit && !$codeHit) continue;
+            if ($searchRawLower !== '') {
+                $pName = (string)($product['name'] ?? '');
+                $pCode = (string)($product['code'] ?? '');
+                $pColor = (string)($product['brand_color'] ?? '');
+                $pKeywords = (string)($meta['keywords_text'] ?? '');
+
+                $exactCodeHit = strcasecmp(trim($pCode), $search) === 0;
+                $codeHit = $exactCodeHit || $this->containsUtf8($pCode, $searchRawLower);
+                $nameHit = $this->containsUtf8($pName, $searchRawLower);
+                $keywordHit = $pKeywords !== '' && $this->containsUtf8($pKeywords, $searchNormalized);
+
+                $searchScore = 0;
+                if ($exactCodeHit) {
+                    $searchScore = 100;
+                } elseif ($codeHit) {
+                    $searchScore = 80;
+                } elseif ($nameHit) {
+                    $searchScore = 60;
+                } elseif ($keywordHit) {
+                    $searchScore = 30;
+                } elseif (count($searchTokens) > 1) {
+                    // Multi-word queries match when all terms appear across name, SKU, color, or SEO keywords
+                    $combinedHaystack = $this->toLowerUtf8($pName . ' ' . $pCode . ' ' . $pColor) . ' ' . $pKeywords;
+                    $allTokensHit = true;
+                    foreach ($searchTokens as $tok) {
+                        if (!$this->containsUtf8($combinedHaystack, $tok)) {
+                            $allTokensHit = false;
+                            break;
+                        }
+                    }
+                    if ($allTokensHit) {
+                        $searchScore = 20;
+                    }
+                }
+
+                if ($searchScore === 0) {
+                    continue;
+                }
+                $product['_meta']['_search_score'] = $searchScore;
             }
 
             if ($catType !== '' && $catId > 0) {
@@ -403,6 +492,15 @@ class ProductModel extends Model {
             usort($filteredProducts, fn($a, $b) => strcasecmp((string)$a['name'], (string)$b['name']));
         } elseif ($sort === 'name_desc') {
             usort($filteredProducts, fn($a, $b) => strcasecmp((string)$b['name'], (string)$a['name']));
+        } elseif ($searchRawLower !== '') {
+            // Prioritize exact SKU / product name matches ahead of SEO-keyword-only matches
+            usort($filteredProducts, function ($a, $b) {
+                $scoreCmp = ($b['_meta']['_search_score'] ?? 0) <=> ($a['_meta']['_search_score'] ?? 0);
+                if ($scoreCmp !== 0) {
+                    return $scoreCmp;
+                }
+                return ($b['_meta']['sku_num'] ?? 0) <=> ($a['_meta']['sku_num'] ?? 0);
+            });
         }
 
         $this->lastFilteredCount = count($filteredProducts);
