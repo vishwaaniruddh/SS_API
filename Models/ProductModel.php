@@ -783,7 +783,18 @@ class ProductModel extends Model {
             'availability' => $product['availability'] ?? 'both'
         ];
     }
+    private function cleanSeoField(?string $value): string {
+        $text = html_entity_decode((string)$value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        // Repair latin1 currency corruption such as "?300" -> "₹300"
+        $text = (string)preg_replace('/(?<=\s|^|[at|for|@]\s)\?(?=\d)/u', '₹', $text);
+        $text = (string)preg_replace('/\?(?=\d{2,})/u', '₹', $text);
+        return trim($text);
+    }
+
     public function getProductById($id, $type) {
+        if ($this->db) {
+            @mysqli_set_charset($this->db, 'utf8mb4');
+        }
         $id = (int)$id;
         $table = ($type === 'jewellery') ? 'product' : 'garment_product';
         $id_field = ($type === 'jewellery') ? 'product_id' : 'gproduct_id';
@@ -800,22 +811,31 @@ class ProductModel extends Model {
         $product = $this->fetchOne($result);
 
         if ($product) {
+            // Decode & repair legacy latin1 product SEO fields first
+            $product['meta_title'] = $this->cleanSeoField($product['meta_title'] ?? '');
+            $product['meta_description'] = $this->cleanSeoField($product['meta_description'] ?? '');
+            $product['meta_keywords'] = $this->cleanSeoField($product['meta_keywords'] ?? '');
+
+            // Prefer canonical UTF-8 `seo_meta` over `product` (which is latin1_swedish_ci and corrupts ₹ -> ?)
             $seoPageType = ($type === 'jewellery') ? 'product' : 'garment';
             $seoRes = @mysqli_query($this->db, "SELECT meta_title, meta_description, meta_keywords, focus_keyword FROM seo_meta WHERE page_type = '$seoPageType' AND entity_id = $id LIMIT 1");
             if ($seoRes && ($seoRow = mysqli_fetch_assoc($seoRes))) {
-                if (empty(trim((string)($product['meta_title'] ?? ''))) && !empty($seoRow['meta_title'])) {
-                    $product['meta_title'] = $seoRow['meta_title'];
+                $smTitle = $this->cleanSeoField($seoRow['meta_title'] ?? '');
+                $smDesc  = $this->cleanSeoField($seoRow['meta_description'] ?? '');
+                $smKw    = $this->cleanSeoField($seoRow['meta_keywords'] ?? '');
+                if ($smTitle !== '') {
+                    $product['meta_title'] = $smTitle;
                 }
-                if (empty(trim((string)($product['meta_description'] ?? ''))) && !empty($seoRow['meta_description'])) {
-                    $product['meta_description'] = $seoRow['meta_description'];
+                if ($smDesc !== '') {
+                    $product['meta_description'] = $smDesc;
                 }
-                if (empty(trim((string)($product['meta_keywords'] ?? ''))) && !empty($seoRow['meta_keywords'])) {
-                    $product['meta_keywords'] = $seoRow['meta_keywords'];
+                if ($smKw !== '') {
+                    $product['meta_keywords'] = $smKw;
                 }
-                $product['focus_keyword'] = $seoRow['focus_keyword'] ?? '';
+                $product['focus_keyword'] = trim((string)($seoRow['focus_keyword'] ?? ''));
             }
-            if (empty(trim((string)($product['meta_keywords'] ?? ''))) && !empty($product['ss_seo_keywords'])) {
-                $product['meta_keywords'] = $product['ss_seo_keywords'];
+            if ($product['meta_keywords'] === '' && !empty($product['ss_seo_keywords'])) {
+                $product['meta_keywords'] = $this->cleanSeoField($product['ss_seo_keywords']);
             }
             $product['type'] = $type;
             $product['colors'] = $this->parseColors($product['brand_color'] ?? '');
