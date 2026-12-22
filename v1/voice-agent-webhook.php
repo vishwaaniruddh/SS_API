@@ -141,6 +141,7 @@ function voiceEnsureSchema($db): void
     @mysqli_query($db, "CREATE TABLE IF NOT EXISTS lead_calls (
         id INT AUTO_INCREMENT PRIMARY KEY,
         lead_id INT NOT NULL DEFAULT 0,
+        provider VARCHAR(24) NOT NULL DEFAULT 'elevenlabs',
         conversation_id VARCHAR(120) NOT NULL,
         agent_id VARCHAR(120) NOT NULL DEFAULT '',
         caller_phone VARCHAR(40) NOT NULL DEFAULT '',
@@ -162,6 +163,14 @@ function voiceEnsureSchema($db): void
         INDEX idx_lead_calls (lead_id),
         INDEX idx_call_created (created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    $lcCols = [];
+    if ($cr = @mysqli_query($db, "SHOW COLUMNS FROM lead_calls")) {
+        while ($cRow = mysqli_fetch_assoc($cr)) $lcCols[$cRow['Field']] = true;
+    }
+    if (!isset($lcCols['provider'])) {
+        @mysqli_query($db, "ALTER TABLE lead_calls ADD COLUMN provider VARCHAR(24) NOT NULL DEFAULT 'elevenlabs' AFTER lead_id");
+    }
 
     @mysqli_query($db, "CREATE TABLE IF NOT EXISTS lead_appointments (
         id INT AUTO_INCREMENT PRIMARY KEY,
@@ -564,15 +573,22 @@ voiceEnsureSchema($db);
 $settings = voiceGetSettings($db);
 
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET') {
+    $activeProv = 'elevenlabs';
+    if ($pr = @mysqli_query($db, "SELECT setting_value FROM site_settings WHERE setting_key = 'voice_active_provider' LIMIT 1")) {
+        $pv = trim((string)(mysqli_fetch_row($pr)[0] ?? ''));
+        if (in_array($pv, ['elevenlabs', 'sarvam'], true)) $activeProv = $pv;
+    }
     voiceJson([
         'ok'                 => true,
-        'service'            => 'Sri Shringarr Voice AI Webhook',
-        'version'            => '1.0',
+        'service'            => 'Sri Shringarr Hybrid Voice AI Webhook',
+        'version'            => '2.0',
+        'active_provider'    => $activeProv,
+        'providers'          => ['elevenlabs', 'sarvam'],
         'secret_configured'  => $settings['elevenlabs_webhook_secret'] !== '',
         'token_configured'   => $settings['voice_tool_token'] !== '',
         'store_hours'        => $settings['store_hours'],
         'tools'              => ['lead_context', 'lookup_product', 'check_slots', 'book_trial', 'send_whatsapp_link'],
-        'post_call_events'   => ['post_call_transcription', 'post_call_audio', 'call_initiation_failure'],
+        'post_call_events'   => ['post_call_transcription', 'post_call_audio', 'call_initiation_failure', 'sarvam_webhook'],
     ]);
 }
 
@@ -790,6 +806,116 @@ if ($tool !== '') {
     }
 
     voiceJson(['ok' => false, 'error' => "Unknown tool: {$tool}"], 400);
+}
+
+// =============================================================================
+// 1B. SARVAM AI SAMVAAD POST-CALL WEBHOOK (?provider=sarvam)
+// =============================================================================
+$providerParam = strtolower(trim((string)($_GET['provider'] ?? '')));
+if ($providerParam === 'sarvam') {
+    if (!voiceVerifyToolToken($settings)) {
+        voiceJson(['ok' => false, 'error' => 'Unauthorized Sarvam webhook. Provide valid X-Voice-Token header.'], 401);
+    }
+
+    $convIdRaw = (string)($payload['interaction_id'] ?? $payload['attempt_id'] ?? $payload['conversation_id'] ?? $payload['call_id'] ?? ('sarvam_' . time()));
+    $convIdSafe = preg_replace('/[^a-zA-Z0-9_-]/', '', $convIdRaw);
+    if ($convIdSafe === '') $convIdSafe = 'sarvam_' . time();
+
+    $agentId = trim((string)($payload['app_id'] ?? $payload['agent_id'] ?? 'sarvam_samvaad'));
+    $rawPhone = trim((string)($payload['user_phone_number'] ?? $payload['customer_phone'] ?? $payload['to_number'] ?? $payload['phone'] ?? ''));
+    $callerPhone = voiceNormalizePhone($rawPhone) !== '' ? $rawPhone : '';
+    $direction = in_array(strtolower((string)($payload['direction'] ?? 'outbound')), ['inbound', 'outbound'], true)
+        ? strtolower((string)($payload['direction'] ?? 'outbound')) : 'outbound';
+    $statusRaw = strtolower(trim((string)($payload['status'] ?? $payload['call_status'] ?? 'completed')));
+    $status = in_array($statusRaw, ['failed', 'no_answer', 'busy', 'cancelled', 'missed'], true) ? 'failed' : 'completed';
+    $durationSecs = (int)round((float)($payload['duration_secs'] ?? $payload['duration'] ?? $payload['call_duration_secs'] ?? 0));
+    $summary = trim((string)($payload['summary'] ?? $payload['transcript_summary'] ?? ''));
+    $failureReason = $status === 'failed' ? trim((string)($payload['failure_reason'] ?? $payload['error'] ?? $statusRaw)) : '';
+
+    $transcriptText = '';
+    if (is_string($payload['transcript'] ?? null)) {
+        $transcriptText = trim($payload['transcript']);
+    } elseif (is_array($payload['transcript'] ?? null)) {
+        $tLines = [];
+        foreach ($payload['transcript'] as $turn) {
+            if (!is_array($turn)) continue;
+            $role = in_array(strtolower((string)($turn['role'] ?? $turn['speaker'] ?? '')), ['agent', 'assistant', 'bot'], true) ? 'Agent' : 'Customer';
+            $txt = trim((string)($turn['message'] ?? $turn['text'] ?? ''));
+            if ($txt !== '') $tLines[] = "{$role}: {$txt}";
+        }
+        $transcriptText = implode("\n", $tLines);
+    }
+    $transcriptJson = json_encode($payload['transcript'] ?? [], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+    $leadId = (int)($payload['lead_id'] ?? $payload['user_config']['lead_id'] ?? 0);
+    $lead = voiceFindLead($db, $leadId, $callerPhone);
+    $resolvedLeadId = $lead ? (int)$lead['id'] : 0;
+
+    // Optional HTTPS recording download into protected storage
+    $audioFile = '';
+    $audioBytes = 0;
+    $recUrl = trim((string)($payload['recording_url'] ?? $payload['audio_url'] ?? ''));
+    if ($recUrl !== '' && stripos($recUrl, 'https://') === 0 && function_exists('curl_init')) {
+        $ch = curl_init($recUrl);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => false,
+            CURLOPT_TIMEOUT        => 25,
+            CURLOPT_SSL_VERIFYPEER => true,
+        ]);
+        $bin = curl_exec($ch);
+        $hc  = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        unset($ch);
+        if ($hc === 200 && is_string($bin) && strlen($bin) > 100 && strlen($bin) <= 25 * 1024 * 1024) {
+            $ext = (stripos($recUrl, '.wav') !== false) ? '.wav' : '.mp3';
+            $audioFile = $convIdSafe . $ext;
+            @file_put_contents(voiceEnsureStorageDir() . '/' . $audioFile, $bin, LOCK_EX);
+            $audioBytes = strlen($bin);
+        }
+    }
+
+    $rawTrim = mb_substr($rawBody, 0, 65000);
+    $stmt = @mysqli_prepare($db, "INSERT INTO lead_calls (lead_id, provider, conversation_id, agent_id, caller_phone, direction, status, duration_secs, summary, transcript_text, transcript_json, audio_file, audio_bytes, failure_reason, raw_payload)
+        VALUES (?, 'sarvam', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+            lead_id = IF(VALUES(lead_id) > 0, VALUES(lead_id), lead_id),
+            provider = 'sarvam',
+            status = VALUES(status),
+            duration_secs = IF(VALUES(duration_secs) > 0, VALUES(duration_secs), duration_secs),
+            summary = IF(VALUES(summary) != '', VALUES(summary), summary),
+            transcript_text = IF(VALUES(transcript_text) != '', VALUES(transcript_text), transcript_text),
+            transcript_json = IF(VALUES(transcript_json) != '', VALUES(transcript_json), transcript_json),
+            audio_file = IF(VALUES(audio_file) != '', VALUES(audio_file), audio_file),
+            audio_bytes = IF(VALUES(audio_bytes) > 0, VALUES(audio_bytes), audio_bytes),
+            failure_reason = VALUES(failure_reason),
+            raw_payload = VALUES(raw_payload)");
+    if ($stmt) {
+        mysqli_stmt_bind_param($stmt, 'isssssissssiss', $resolvedLeadId, $convIdSafe, $agentId, $callerPhone, $direction, $status, $durationSecs, $summary, $transcriptText, $transcriptJson, $audioFile, $audioBytes, $failureReason, $rawTrim);
+        @mysqli_stmt_execute($stmt);
+        mysqli_stmt_close($stmt);
+    }
+
+    if ($resolvedLeadId > 0) {
+        $durLabel = $durationSecs > 0 ? sprintf('%dm %02ds', intdiv($durationSecs, 60), $durationSecs % 60) : 'short call';
+        $logMsg = $status === 'failed'
+            ? "[Sarvam AI Call Failed] {$failureReason}"
+            : "[Sarvam AI Call · {$durLabel}] " . ($summary !== '' ? $summary : 'Call completed — view transcript & audio in Voice AI Studio.');
+        voiceLogLeadResponse($db, $resolvedLeadId, 'call', $direction, $logMsg, 'Sarvam AI Agent');
+    }
+
+    $savedCallId = (int)(mysqli_fetch_row(@mysqli_query($db, "SELECT id FROM lead_calls WHERE conversation_id = '$convIdSafe' LIMIT 1"))[0] ?? 0);
+    if ($savedCallId > 0 && $status === 'completed') {
+        @voiceAutoAnalyzeAndCreateTodos($db, $savedCallId, $resolvedLeadId, $transcriptText, $summary);
+    }
+
+    voiceJson([
+        'ok'              => true,
+        'provider'        => 'sarvam',
+        'conversation_id' => $convIdSafe,
+        'lead_id'         => $resolvedLeadId,
+        'call_id'         => $savedCallId,
+        'audio_saved'     => $audioBytes > 0,
+    ]);
 }
 
 // =============================================================================
