@@ -48,9 +48,16 @@ function voiceJson(array $payload, int $status = 200): void
 
 function voiceNormalizePhone(?string $raw): string
 {
-    $d = preg_replace('/\D+/', '', (string)$raw);
+    $s = trim((string)$raw);
+    if ($s === '' || stripos($s, 'user_') === 0 || preg_match('/[a-zA-Z]{2,}/', $s)) {
+        return '';
+    }
+    $d = preg_replace('/\D+/', '', $s);
     if (strlen($d) > 10 && substr($d, 0, 2) === '91') {
         $d = substr($d, 2);
+    }
+    if (strlen($d) < 9 || strlen($d) > 12) {
+        return '';
     }
     if (strlen($d) > 10) {
         $d = substr($d, -10);
@@ -172,6 +179,142 @@ function voiceEnsureSchema($db): void
         INDEX idx_appt_date (appointment_date, slot_time),
         INDEX idx_appt_lead (lead_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    @mysqli_query($db, "CREATE TABLE IF NOT EXISTS lead_todos (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        lead_id INT NOT NULL DEFAULT 0,
+        call_id INT NOT NULL DEFAULT 0,
+        title VARCHAR(255) NOT NULL,
+        action_type VARCHAR(32) NOT NULL DEFAULT 'whatsapp',
+        priority VARCHAR(16) NOT NULL DEFAULT 'normal',
+        due_date VARCHAR(32) NOT NULL DEFAULT '',
+        suggested_sku_query VARCHAR(120) NOT NULL DEFAULT '',
+        whatsapp_draft TEXT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'open',
+        created_by VARCHAR(60) NOT NULL DEFAULT 'Gemini AI',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_todo_lead (lead_id),
+        INDEX idx_todo_status (status),
+        INDEX idx_todo_call (call_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+}
+
+function voiceGetGeminiKey($db): string
+{
+    if ($db) {
+        $r = @mysqli_query($db, "SELECT setting_value FROM site_settings WHERE setting_key = 'gemini_api_key' LIMIT 1");
+        if ($r && ($row = mysqli_fetch_assoc($r)) && trim((string)$row['setting_value']) !== '') {
+            return trim((string)$row['setting_value']);
+        }
+    }
+    $envKey = trim((string)(getenv('GEMINI_API_KEY') ?: ''));
+    if ($envKey !== '') return $envKey;
+    $secretsPath = dirname(__DIR__, 2) . '/new_admin/Config/secrets.php';
+    if (is_file($secretsPath)) {
+        $sec = @include $secretsPath;
+        if (is_array($sec) && !empty($sec['GEMINI_API_KEY'])) {
+            return trim((string)$sec['GEMINI_API_KEY']);
+        }
+    }
+    return '';
+}
+
+function voiceAutoAnalyzeAndCreateTodos($db, int $callId, int $leadId, string $transcriptText, string $summary): void
+{
+    $apiKey = voiceGetGeminiKey($db);
+    if ($apiKey === '' || $callId <= 0 || ($transcriptText === '' && $summary === '')) return;
+
+    $lead = $leadId > 0 ? mysqli_fetch_assoc(@mysqli_query($db, "SELECT id, name, phone, location, event_date, budget, product_sku, subject, status FROM leads WHERE id = $leadId LIMIT 1")) : null;
+    $today = date('Y-m-d');
+    $srcText = mb_substr($transcriptText !== '' ? $transcriptText : $summary, 0, 9000);
+    $prompt = "You are Sales Ops AI for Sri Shringarr Fashion Studio (Vile Parle East, Mumbai; Bridal Lehengas & Jewellery Rent/Buy; closed Mondays; pan-India courier 2-3 days).\n"
+        . "Today: {$today}. Lead: " . json_encode($lead ?: [], JSON_UNESCAPED_UNICODE) . "\n"
+        . "Call Transcript:\n{$srcText}\n\n"
+        . "Return ONLY JSON: {\"summary\":\"...\",\"lead_score\":80,\"recommended_status\":\"follow_up\",\"priority\":\"high\",\"extracted_updates\":{\"customer_name\":\"\",\"location\":\"\",\"budget\":\"\",\"event_date\":\"\",\"product_sku\":\"\",\"occasion\":\"\"},\"whatsapp_followup\":\"...\",\"todos\":[{\"title\":\"...\",\"action_type\":\"whatsapp|call|video_call|studio_trial|quote|other\",\"priority\":\"high|normal\",\"due_date\":\"{$today}\",\"suggested_sku_query\":\"\"}],\"appointment\":{\"should_book\":false,\"appointment_type\":\"studio_trial|video_call\",\"date\":\"\",\"slot_time\":\"\",\"notes\":\"\"}}. Create 1-4 concrete todos (e.g. send matching red lehenga on WhatsApp). Never book Monday.";
+
+    $url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=' . rawurlencode($apiKey);
+    $ch = curl_init($url);
+    curl_setopt_array($ch, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_POST           => true,
+        CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
+        CURLOPT_POSTFIELDS     => json_encode([
+            'contents' => [['parts' => [['text' => $prompt]]]],
+            'generationConfig' => ['temperature' => 0.2, 'responseMimeType' => 'application/json'],
+        ], JSON_UNESCAPED_UNICODE),
+        CURLOPT_TIMEOUT        => 25,
+        CURLOPT_SSL_VERIFYPEER => true,
+    ]);
+    $raw = curl_exec($ch);
+    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    unset($ch);
+    if ($code !== 200 || !is_string($raw)) return;
+    $outer = json_decode($raw, true);
+    $jsonTxt = (string)($outer['candidates'][0]['content']['parts'][0]['text'] ?? '');
+    $ai = json_decode($jsonTxt, true);
+    if (!is_array($ai)) return;
+
+    $ext = is_array($ai['extracted_updates'] ?? null) ? $ai['extracted_updates'] : [];
+    if ($leadId === 0 && !empty($ext['customer_name'])) {
+        $nEsc = mysqli_real_escape_string($db, trim((string)$ext['customer_name']));
+        if (strlen($nEsc) >= 3 && ($mr = @mysqli_query($db, "SELECT id FROM leads WHERE LOWER(name) = LOWER('$nEsc') ORDER BY id DESC LIMIT 1")) && ($mrow = mysqli_fetch_assoc($mr))) {
+            $leadId = (int)$mrow['id'];
+            @mysqli_query($db, "UPDATE lead_calls SET lead_id = $leadId WHERE id = $callId LIMIT 1");
+        }
+    }
+
+    $aiSum = trim((string)($ai['summary'] ?? $summary));
+    $evalJson = json_encode($ai, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    $stmtC = @mysqli_prepare($db, "UPDATE lead_calls SET summary = ?, evaluation_json = ? WHERE id = ? LIMIT 1");
+    if ($stmtC) {
+        mysqli_stmt_bind_param($stmtC, 'ssi', $aiSum, $evalJson, $callId);
+        @mysqli_stmt_execute($stmtC);
+        mysqli_stmt_close($stmtC);
+    }
+
+    if ($leadId > 0) {
+        $score = max(1, min(100, (int)($ai['lead_score'] ?? 60)));
+        $pri = in_array($ai['priority'] ?? '', ['high', 'normal', 'low'], true) ? $ai['priority'] : 'normal';
+        $st = in_array($ai['recommended_status'] ?? '', ['new', 'contacted', 'trial_scheduled', 'follow_up', 'converted', 'lost'], true) ? $ai['recommended_status'] : 'follow_up';
+        $sets = ['ai_score = ?', 'ai_summary = ?', 'priority = ?'];
+        $types = 'iss';
+        $params = [$score, mb_substr($aiSum, 0, 250), $pri];
+        if (!in_array((string)($lead['status'] ?? ''), ['converted', 'lost'], true)) {
+            $sets[] = 'status = ?'; $types .= 's'; $params[] = $st;
+        }
+        foreach (['location' => 120, 'budget' => 64, 'event_date' => 48, 'product_sku' => 64, 'occasion' => 180] as $fk => $ml) {
+            if (!empty($ext[$fk])) {
+                $col = $fk === 'occasion' ? 'subject' : $fk;
+                $sets[] = "$col = ?"; $types .= 's'; $params[] = mb_substr(trim((string)$ext[$fk]), 0, $ml);
+            }
+        }
+        $types .= 'i'; $params[] = $leadId;
+        if ($stmtL = @mysqli_prepare($db, 'UPDATE leads SET ' . implode(', ', $sets) . ' WHERE id = ? LIMIT 1')) {
+            mysqli_stmt_bind_param($stmtL, $types, ...$params);
+            @mysqli_stmt_execute($stmtL);
+            mysqli_stmt_close($stmtL);
+        }
+    }
+
+    $waDraft = trim((string)($ai['whatsapp_followup'] ?? ''));
+    foreach (($ai['todos'] ?? []) as $t) {
+        if (!is_array($t)) continue;
+        $title = mb_substr(trim((string)($t['title'] ?? '')), 0, 255);
+        if ($title === '') continue;
+        $actType = in_array($t['action_type'] ?? '', ['whatsapp', 'call', 'video_call', 'studio_trial', 'quote', 'other'], true) ? $t['action_type'] : 'whatsapp';
+        $tPri = in_array($t['priority'] ?? '', ['high', 'normal', 'low'], true) ? $t['priority'] : 'normal';
+        $due = mb_substr(trim((string)($t['due_date'] ?? $today)), 0, 32);
+        $skuQ = mb_substr(trim((string)($t['suggested_sku_query'] ?? '')), 0, 120);
+        $tWa = $actType === 'whatsapp' ? $waDraft : '';
+        $tEsc = mysqli_real_escape_string($db, $title);
+        if (mysqli_fetch_row(@mysqli_query($db, "SELECT id FROM lead_todos WHERE call_id = $callId AND title = '$tEsc' LIMIT 1"))) continue;
+        if ($stmtT = @mysqli_prepare($db, "INSERT INTO lead_todos (lead_id, call_id, title, action_type, priority, due_date, suggested_sku_query, whatsapp_draft, status, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', 'Gemini AI')")) {
+            mysqli_stmt_bind_param($stmtT, 'iissssss', $leadId, $callId, $title, $actType, $tPri, $due, $skuQ, $tWa);
+            @mysqli_stmt_execute($stmtT);
+            mysqli_stmt_close($stmtT);
+        }
+    }
 }
 
 function voiceGetSettings($db): array
@@ -673,13 +816,13 @@ $dynVars = $data['conversation_initiation_client_data']['dynamic_variables'] ?? 
 if (!is_array($dynVars)) $dynVars = [];
 
 $leadId = (int)($dynVars['lead_id'] ?? $data['metadata']['lead_id'] ?? $payload['lead_id'] ?? 0);
-$callerPhone = trim((string)(
+$rawCaller = trim((string)(
     $data['metadata']['phone_call']['external_number']
     ?? $dynVars['customer_phone']
     ?? $dynVars['phone']
-    ?? $data['user_id']
     ?? ''
 ));
+$callerPhone = voiceNormalizePhone($rawCaller) !== '' ? $rawCaller : '';
 $direction = trim((string)($data['metadata']['phone_call']['direction'] ?? 'outbound'));
 if (!in_array($direction, ['inbound', 'outbound'], true)) $direction = 'outbound';
 
@@ -748,7 +891,13 @@ if ($eventType === 'post_call_transcription') {
         }
     }
 
-    voiceJson(['ok' => true, 'event' => 'post_call_transcription', 'conversation_id' => $convIdSafe, 'lead_id' => $resolvedLeadId]);
+    // Automatically refine next steps, extract city/budget/event_date & create AI To-Dos with Gemini
+    $savedCallId = (int)(mysqli_fetch_row(@mysqli_query($db, "SELECT id FROM lead_calls WHERE conversation_id = '$convIdSafe' LIMIT 1"))[0] ?? 0);
+    if ($savedCallId > 0) {
+        @voiceAutoAnalyzeAndCreateTodos($db, $savedCallId, $resolvedLeadId, $transcriptText, $summary);
+    }
+
+    voiceJson(['ok' => true, 'event' => 'post_call_transcription', 'conversation_id' => $convIdSafe, 'lead_id' => $resolvedLeadId, 'call_id' => $savedCallId]);
 }
 
 if ($eventType === 'post_call_audio') {
