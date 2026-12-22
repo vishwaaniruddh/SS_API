@@ -22,6 +22,14 @@ class ProductModel extends Model {
         }
     }
 
+    public function getDbConnection() {
+        return $this->db;
+    }
+
+    public function getCatalogSnapshotPublic(bool $forceRefresh = false): ?array {
+        return $this->getCatalogSnapshot($forceRefresh);
+    }
+
     private function getCatalogSnapshot(bool $forceRefresh = false): ?array {
         $cacheFile = self::CATALOG_CACHE_FILE;
         if (!$forceRefresh && is_file($cacheFile) && (time() - @filemtime($cacheFile)) < self::CATALOG_CACHE_TTL) {
@@ -479,6 +487,32 @@ class ProductModel extends Model {
             }
 
             $filteredProducts[] = $product;
+        }
+
+        if ($sort === 'sku_desc' && $searchRawLower !== '' && count($filteredProducts) > 5) {
+            // Suppress cross-vertical SEO keyword noise (e.g. bangles tagged "match with bridal lehenga")
+            // when strong title/SKU hits already exist predominantly in one vertical.
+            $strongTypes = ['garments' => 0, 'jewellery' => 0];
+            foreach ($filteredProducts as $fp) {
+                if (($fp['_meta']['_search_score'] ?? 0) >= 60) {
+                    $ft = $fp['type'] ?? '';
+                    if (isset($strongTypes[$ft])) {
+                        $strongTypes[$ft]++;
+                    }
+                }
+            }
+            $dominantType = '';
+            if ($strongTypes['garments'] >= 5 && $strongTypes['jewellery'] === 0) {
+                $dominantType = 'garments';
+            } elseif ($strongTypes['jewellery'] >= 5 && $strongTypes['garments'] === 0) {
+                $dominantType = 'jewellery';
+            }
+            if ($dominantType !== '') {
+                $filteredProducts = array_values(array_filter(
+                    $filteredProducts,
+                    static fn($fp) => (($fp['_meta']['_search_score'] ?? 0) >= 60) || (($fp['type'] ?? '') === $dominantType)
+                ));
+            }
         }
 
         $sortPriceField = ($mode_param === 'buy') ? 'sale_price' : 'rent_price';
