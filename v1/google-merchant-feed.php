@@ -193,6 +193,10 @@ function gmc_normalize_brand(?string $raw): string {
     if ($b === '' || preg_match('/^sri\s*shringa+r+$/i', $b)) {
         return 'Sri Shringarr';
     }
+    // Unify ALL-CAPS multi-word brands like "HER CLOSET" -> "Her Closet"
+    if (strlen($b) > 3 && $b === strtoupper($b) && preg_match('/[A-Z]/', $b)) {
+        return ucwords(strtolower($b));
+    }
     return $b;
 }
 
@@ -319,13 +323,24 @@ function gmc_infer_colors(string $title, array $existingColors): array {
 
 function gmc_infer_size(string $type, string $sizeAvail, string $sku, string $title): string {
     $s = trim(strip_tags($sizeAvail));
+    $cleanVal = static function (string $val) use ($type): string {
+        $v = trim($val);
+        if ($v === '' || strtolower($v) === 'null') return '';
+        // Skip bare legacy DB numeric IDs on garments (e.g. "5"), while keeping real bust sizes like 32–52
+        if ($type === 'garments' && preg_match('/^\d+(\.\d+)?$/', $v)) {
+            $n = (float)$v;
+            if ($n < 28 || $n > 60) return '';
+        }
+        return $v;
+    };
     if ($s !== '' && strtolower($s) !== 'null') {
         $dec = json_decode($s, true);
         if (is_array($dec)) {
-            $vals = array_values(array_filter(array_map(static fn($v) => trim((string)$v), $dec)));
+            $vals = array_values(array_filter(array_map($cleanVal, array_map('strval', $dec))));
             if (!empty($vals)) return substr(implode('/', array_slice($vals, 0, 3)), 0, 100);
         } else {
-            return substr($s, 0, 100);
+            $single = $cleanVal($s);
+            if ($single !== '') return substr($single, 0, 100);
         }
     }
     if ($type === 'garments') {
@@ -676,6 +691,9 @@ foreach ($products as $p) {
     }
     if ($size !== '') {
         $out[] = '      <g:size>' . gmc_xml_esc($size) . '</g:size>';
+    }
+    if ($isRentalsFeed) {
+        $out[] = '      <g:return_policy_label>rental_terms</g:return_policy_label>';
     }
     foreach ($highlights as $hl) {
         $out[] = '      <g:product_highlight>' . gmc_xml_esc($hl) . '</g:product_highlight>';
