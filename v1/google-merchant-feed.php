@@ -3,7 +3,11 @@
  * Google Merchant Center (Shopping & Free Listings) XML Product Feed
  * Endpoint: https://srishringarr.com/API/v1/google-merchant-feed.php
  * Optional query params:
- *   ?type=all|jewellery|garments
+ *   ?type=all|jewellery|garments|rentals
+ *     - all|jewellery|garments: Buy-eligible catalog (availability <> 'rent'), policy-safe Buy price;
+ *       titles include "Rent & Buy" for dual-mode items so Shopping matches rental intent.
+ *     - rentals: Rent-only catalog (availability = 'rent') as a separate secondary feed with
+ *       "3-Day Rental" in titles and exact matching rental price (zero URL overlap with main feed).
  *   ?refresh=1   (bypass 6-hour file cache)
  */
 
@@ -23,9 +27,10 @@ use API\Core\Database;
 use API\Services\DiscountService;
 
 $typeFilter = $_GET['type'] ?? 'all';
-if (!in_array($typeFilter, ['all', 'jewellery', 'garments'], true)) {
+if (!in_array($typeFilter, ['all', 'jewellery', 'garments', 'rentals'], true)) {
     $typeFilter = 'all';
 }
+$isRentalsFeed = ($typeFilter === 'rentals');
 $forceRefresh = !empty($_GET['refresh']);
 
 $cacheDir = __DIR__ . '/../cache';
@@ -183,15 +188,190 @@ function gmc_google_category(string $type, string $name): string {
     return 'Apparel & Accessories > Jewelry > Necklaces';
 }
 
+function gmc_normalize_brand(?string $raw): string {
+    $b = trim((string)$raw);
+    if ($b === '' || preg_match('/^sri\s*shringa+r+$/i', $b)) {
+        return 'Sri Shringarr';
+    }
+    return $b;
+}
+
+function gmc_normalize_title_case(string $title): string {
+    $keepUpper = ['AD', 'CZ', 'XS', 'XL', 'XXL', 'XXXL', '2XL', '3XL', 'SKU', 'MRP', 'INR', 'KDM'];
+    return (string)preg_replace_callback('/\b[A-Z]{3,}\b/', static function ($m) use ($keepUpper) {
+        $w = $m[0];
+        if (in_array($w, $keepUpper, true)) {
+            return $w;
+        }
+        return ucfirst(strtolower($w));
+    }, $title);
+}
+
 function gmc_xml_esc(string $s): string {
     // Strip invalid XML 1.0 control chars
     $s = (string)preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F]/u', '', $s);
     return htmlspecialchars($s, ENT_XML1, 'UTF-8');
 }
 
-// 1. Fetch candidate products eligible for purchase
+function gmc_infer_material(string $type, string $title, string $desc): string {
+    $hay = strtolower($title . ' ' . $desc);
+    $map = $type === 'garments'
+        ? [
+            'raw silk' => 'Raw Silk',
+            'banarasi' => 'Banarasi Silk',
+            'silk' => 'Silk',
+            'velvet' => 'Velvet',
+            'tulle' => 'Tulle',
+            'georgette' => 'Georgette',
+            'chiffon' => 'Chiffon',
+            'organza' => 'Organza',
+            'brocade' => 'Brocade',
+            'satin' => 'Satin',
+            'crepe' => 'Crepe',
+            'linen' => 'Linen',
+            'cotton' => 'Cotton',
+            'sequin' => 'Net',
+            'net' => 'Net',
+        ]
+        : [
+            'american diamond' => 'American Diamond',
+            'cubic zirconia' => 'Cubic Zirconia',
+            'polki' => 'Polki',
+            'kundan' => 'Kundan',
+            'silver plated' => 'Silver Plated Brass',
+            'oxidized' => 'Oxidized Alloy',
+            'oxidised' => 'Oxidized Alloy',
+            'gold plated' => 'Gold Plated Brass',
+            'pearl' => 'Pearl',
+            'brass' => 'Brass',
+            'alloy' => 'Metal Alloy',
+        ];
+    foreach ($map as $needle => $label) {
+        if (preg_match('/\b' . preg_quote($needle, '/') . '\b/i', $hay)) {
+            return $label;
+        }
+    }
+    return $type === 'jewellery' ? 'Gold Plated Brass' : '';
+}
+
+function gmc_infer_colors(string $title, array $existingColors): array {
+    if (!empty($existingColors)) {
+        return array_values(array_unique($existingColors));
+    }
+    $n = strtolower($title);
+    $palette = [
+        'rose gold' => 'Rose Gold',
+        'antique gold' => 'Antique Gold',
+        'off white' => 'Off White',
+        'navy blue' => 'Navy Blue',
+        'royal blue' => 'Royal Blue',
+        'teal blue' => 'Teal',
+        'pastel pink' => 'Pastel Pink',
+        'dusty pink' => 'Dusty Pink',
+        'ruby pink' => 'Pink',
+        'mint green' => 'Mint Green',
+        'dark green' => 'Dark Green',
+        'emerald' => 'Green',
+        'maroon' => 'Maroon',
+        'crimson' => 'Red',
+        'vermilion' => 'Red',
+        'burgundy' => 'Burgundy',
+        'wine' => 'Wine',
+        'magenta' => 'Magenta',
+        'purple' => 'Purple',
+        'lavender' => 'Lavender',
+        'lilac' => 'Lilac',
+        'mustard' => 'Mustard',
+        'yellow' => 'Yellow',
+        'haldi' => 'Yellow',
+        'orange' => 'Orange',
+        'peach' => 'Peach',
+        'coral' => 'Coral',
+        'beige' => 'Beige',
+        'cream' => 'Cream',
+        'ivory' => 'Ivory',
+        'nude' => 'Beige',
+        'brown' => 'Brown',
+        'teal' => 'Teal',
+        'turquoise' => 'Blue',
+        'blue' => 'Blue',
+        'green' => 'Green',
+        'pink' => 'Pink',
+        'red' => 'Red',
+        'silver' => 'Silver',
+        'rhodium' => 'Silver',
+        'grey' => 'Grey',
+        'gray' => 'Grey',
+        'black' => 'Black',
+        'white' => 'White',
+        'gold' => 'Gold',
+        'multi' => 'Multicolor',
+    ];
+    $found = [];
+    foreach ($palette as $needle => $label) {
+        if (preg_match('/\b' . preg_quote($needle, '/') . '\b/i', $n) && !in_array($label, $found, true)) {
+            $found[] = $label;
+            if (count($found) >= 3) break;
+        }
+    }
+    return $found;
+}
+
+function gmc_infer_size(string $type, string $sizeAvail, string $sku, string $title): string {
+    $s = trim(strip_tags($sizeAvail));
+    if ($s !== '' && strtolower($s) !== 'null') {
+        $dec = json_decode($s, true);
+        if (is_array($dec)) {
+            $vals = array_values(array_filter(array_map(static fn($v) => trim((string)$v), $dec)));
+            if (!empty($vals)) return substr(implode('/', array_slice($vals, 0, 3)), 0, 100);
+        } else {
+            return substr($s, 0, 100);
+        }
+    }
+    if ($type === 'garments') {
+        $hay = ' ' . strtoupper($sku . ' ' . $title) . ' ';
+        if (preg_match('/\b(3XL|XXXL)\b/', $hay) || stripos($sku, '3xl') !== false) return '3XL';
+        if (preg_match('/\b(2XL|XXL)\b/', $hay) || stripos($sku, 'xxl') !== false) return 'XXL';
+        if (preg_match('/\b(XL)\b/', $hay) || preg_match('/xl$/i', $sku)) return 'XL';
+        return '';
+    }
+    if (preg_match('/\b(bangle|kada|ring)\b/i', $title) && stripos($title, 'earring') === false) {
+        return '';
+    }
+    return 'One Size';
+}
+
+function gmc_sub_label(string $type, string $name): string {
+    $n = strtolower($name);
+    if ($type === 'garments') {
+        if (strpos($n, 'lehenga') !== false) return 'Bridal Lehenga';
+        if (strpos($n, 'gown') !== false) return 'Evening Gown';
+        if (strpos($n, 'indo') !== false || strpos($n, 'cape') !== false || strpos($n, 'drape') !== false) return 'Indo-Western';
+        if (strpos($n, 'saree') !== false || strpos($n, 'sari') !== false) return 'Designer Saree';
+        return 'Occasion Wear';
+    }
+    if (strpos($n, 'polki') !== false || strpos($n, 'vilandi') !== false) return 'Polki Jewellery';
+    if (strpos($n, 'kundan') !== false) return 'Kundan Jewellery';
+    if (strpos($n, 'american diamond') !== false || strpos($n, 'cubic zirconia') !== false || preg_match('/\bad\b/', $n)) return 'American Diamond';
+    if (strpos($n, 'bangle') !== false || strpos($n, 'kada') !== false) return 'Bridal Bangles';
+    if (strpos($n, 'earring') !== false || strpos($n, 'jhumk') !== false) return 'Earrings';
+    if (strpos($n, 'tikka') !== false || strpos($n, 'matha') !== false || strpos($n, 'damini') !== false) return 'Head Jewellery';
+    return 'Bridal Jewellery';
+}
+
+function gmc_price_tier(float $price): string {
+    if ($price < 2000) return 'Under 2000';
+    if ($price < 5000) return '2000-5000';
+    if ($price < 15000) return '5000-15000';
+    return '15000+';
+}
+
+// 1. Fetch candidate products (buy-eligible main feed OR rent-only secondary feed)
 $products = [];
-if ($typeFilter === 'all' || $typeFilter === 'jewellery') {
+$availSql = $isRentalsFeed ? "IFNULL(%s.availability, 'both') = 'rent'" : "IFNULL(%s.availability, 'both') <> 'rent'";
+
+if ($typeFilter === 'all' || $typeFilter === 'jewellery' || $isRentalsFeed) {
+    $jCond = sprintf($availSql, 'p');
     $jq = "SELECT p.product_id AS id, p.product_name AS name, p.product_code AS code, 'jewellery' AS type,
                   p.product_desc AS description, p.short_desc, p.sales_price AS original_sales_price,
                   p.rent_price AS db_rent_price, p.deposit AS db_deposit, p.price_source,
@@ -199,7 +379,7 @@ if ($typeFilter === 'all' || $typeFilter === 'jewellery') {
                   p.product_image AS main_image
            FROM product p
            WHERE TRIM(IFNULL(p.product_name, '')) <> ''
-             AND IFNULL(p.availability, 'both') <> 'rent'
+             AND {$jCond}
            ORDER BY p.product_id DESC";
     $jr = mysqli_query($db, $jq);
     if ($jr) {
@@ -209,7 +389,8 @@ if ($typeFilter === 'all' || $typeFilter === 'jewellery') {
     }
 }
 
-if ($typeFilter === 'all' || $typeFilter === 'garments') {
+if ($typeFilter === 'all' || $typeFilter === 'garments' || $isRentalsFeed) {
+    $gCond = sprintf($availSql, 'gp');
     $gq = "SELECT gp.gproduct_id AS id, gp.gproduct_name AS name, gp.gproduct_code AS code, 'garments' AS type,
                   gp.gproduct_desc AS description, gp.short_desc, gp.sales_price AS original_sales_price,
                   gp.rent_price AS db_rent_price, gp.deposit AS db_deposit, gp.price_source,
@@ -217,7 +398,7 @@ if ($typeFilter === 'all' || $typeFilter === 'garments') {
                   gp.gproduct_image AS main_image
            FROM garment_product gp
            WHERE TRIM(IFNULL(gp.gproduct_name, '')) <> ''
-             AND IFNULL(gp.availability, 'both') <> 'rent'
+             AND {$gCond}
            ORDER BY gp.gproduct_id DESC";
     $gr = mysqli_query($db, $gq);
     if ($gr) {
@@ -293,7 +474,7 @@ $out[] = '<rss xmlns:g="http://base.google.com/ns/1.0" version="2.0">';
 $out[] = '  <channel>';
 $out[] = '    <title>Sri Shringarr — Bridal Couture &amp; Heritage Jewellery</title>';
 $out[] = '    <link>' . $SITE_ORIGIN . '</link>';
-$out[] = '    <description>Designer bridal lehengas, evening gowns, Kundan, Polki &amp; American Diamond jewellery available to buy across India from Sri Shringarr, Mumbai.</description>';
+$out[] = '    <description>Designer bridal lehengas, evening gowns, Kundan, Polki &amp; American Diamond jewellery available to rent and buy across India from Sri Shringarr, Mumbai.</description>';
 
 $exportedCount = 0;
 
@@ -364,41 +545,104 @@ foreach ($products as $p) {
         $rentPrice = ceil($rentPrice / 100) * 100;
     }
 
-    if ($salePrice <= 0) continue; // GMC requires positive purchase price
+    if ($isRentalsFeed) {
+        if ($rentPrice <= 0) continue;
+        $discountCheck = [
+            'id' => $id,
+            'type' => $type,
+            'cat_id' => $p['cat_id'] ?? null,
+            'details' => [
+                'rent_price' => $rentPrice,
+                'sale_price' => $salePrice,
+            ],
+        ];
+        $discountService->applyDiscounts($discountCheck);
+        $finalPrice = !empty($discountCheck['details']['has_discount']) && isset($discountCheck['details']['discounted_rent'])
+            ? (float)$discountCheck['details']['discounted_rent']
+            : $rentPrice;
+        $compareAtPrice = ($rentPrice > $finalPrice) ? $rentPrice : 0.0;
+    } else {
+        if ($salePrice <= 0) continue; // GMC requires positive purchase price
 
-    // Apply DiscountService rules if active
-    $discountCheck = [
-        'id' => $id,
-        'type' => $type,
-        'cat_id' => $p['cat_id'] ?? null,
-        'details' => [
-            'rent_price' => $rentPrice,
-            'sale_price' => $salePrice,
-        ],
-    ];
-    $discountService->applyDiscounts($discountCheck);
-    $finalSale = !empty($discountCheck['details']['has_discount']) && isset($discountCheck['details']['discounted_sale'])
-        ? (float)$discountCheck['details']['discounted_sale']
-        : $salePrice;
-
-    $compareAtPrice = ($mrp > $finalSale) ? $mrp : (($salePrice > $finalSale) ? $salePrice : 0.0);
-
-    $title = gmc_clean_text($name, 150);
-    $descRaw = trim((string)($p['description'] ?? ''));
-    if ($descRaw === '') $descRaw = trim((string)($p['short_desc'] ?? ''));
-    $desc = gmc_clean_text($descRaw, 4500);
-    if ($desc === '') {
-        $desc = "{$title} by Sri Shringarr Fashion Studio, Mumbai. Handcrafted ethnic luxury available with pan-India delivery.";
+        // Apply DiscountService rules if active
+        $discountCheck = [
+            'id' => $id,
+            'type' => $type,
+            'cat_id' => $p['cat_id'] ?? null,
+            'details' => [
+                'rent_price' => $rentPrice,
+                'sale_price' => $salePrice,
+            ],
+        ];
+        $discountService->applyDiscounts($discountCheck);
+        $finalPrice = !empty($discountCheck['details']['has_discount']) && isset($discountCheck['details']['discounted_sale'])
+            ? (float)$discountCheck['details']['discounted_sale']
+            : $salePrice;
+        $compareAtPrice = ($mrp > $finalPrice) ? $mrp : (($salePrice > $finalPrice) ? $salePrice : 0.0);
     }
 
+    $availMode = strtolower(trim((string)($p['availability'] ?? 'both')));
+    $colors = gmc_infer_colors($name, gmc_parse_colors($p['brand_color'] ?? ''));
+    $size = gmc_infer_size($type, (string)($p['size_avail'] ?? ''), $sku, $name);
+
+    $baseTitle = gmc_normalize_title_case(gmc_clean_text($name, 120));
+    if ($isRentalsFeed) {
+        $suffix = ' — 3-Day Rental' . ($size !== '' && $size !== 'One Size' ? " / {$size}" : '');
+    } elseif ($availMode === 'both') {
+        $suffix = ' — Rent & Buy';
+    } else {
+        $suffix = '';
+    }
+    $title = ($suffix !== '' && stripos($baseTitle, 'rent') === false)
+        ? gmc_clean_text($baseTitle . $suffix, 150)
+        : gmc_clean_text($baseTitle, 150);
+
+    $material = gmc_infer_material($type, $name, (string)($p['description'] ?? ''));
+    $subLabel = gmc_sub_label($type, $name);
+    $modeLabel = $isRentalsFeed ? '3-Day Rental' : ($availMode === 'both' ? 'Rent & Buy' : 'Buy Only');
+    $tierLabel = gmc_price_tier($finalPrice);
+
+    $descRaw = trim((string)($p['description'] ?? ''));
+    if ($descRaw === '') $descRaw = trim((string)($p['short_desc'] ?? ''));
+    $descBase = gmc_clean_text($descRaw, 4100);
+    if (mb_strlen($descBase) < 160) {
+        $extraDetails = array_filter([
+            $descBase,
+            "{$baseTitle} from Sri Shringarr Fashion Studio, Mumbai.",
+            $material !== '' ? "Crafted in {$material}" . (!empty($colors) ? ' in ' . implode(', ', array_slice($colors, 0, 3)) . ' tones.' : '.') : (!empty($colors) ? 'Color: ' . implode(', ', array_slice($colors, 0, 3)) . '.' : ''),
+            "Category: {$subLabel}. Ideal for weddings, bridal styling, sangeet, reception, and festive celebrations.",
+        ]);
+        $descBase = gmc_clean_text(implode(' ', $extraDetails), 4100);
+    }
+    $rentalNote = $isRentalsFeed
+        ? ' 3-day rental (flexible 3–7 day plans) with custom fitting, steam sanitization, and refundable security deposit. Visit our Vile Parle East, Mumbai studio (Tue–Sun 11 AM–8 PM, Closed Mondays) or book video call styling with pan-India delivery.'
+        : ($availMode === 'both' && $rentPrice > 0
+            ? ' Also available for 3-day rental at ₹' . number_format((int)round($rentPrice)) . ' with custom fitting and sanitization. Studio trials in Vile Parle East, Mumbai (Tue–Sun 11 AM–8 PM, Closed Mondays) & pan-India delivery.'
+            : ' Studio trials in Vile Parle East, Mumbai (Tue–Sun 11 AM–8 PM, Closed Mondays) & pan-India delivery with 7-day free returns.');
+    $desc = gmc_clean_text($descBase . $rentalNote, 4500);
+
     $link = "{$SITE_ORIGIN}/product/{$slug}-{$id}";
-    $gId = ($type === 'jewellery' ? 'SS-J-' : 'SS-G-') . $id;
-    $brand = trim((string)($p['brand_name'] ?? '')) ?: 'Sri Shringarr';
+    $gId = ($isRentalsFeed ? 'SS-R-' : 'SS-') . ($type === 'jewellery' ? 'J-' : 'G-') . $id;
+    $brand = gmc_normalize_brand($p['brand_name'] ?? '');
     $availability = ($qty > 0) ? 'in_stock' : 'out_of_stock';
     $googleCat = gmc_google_category($type, $name);
-    $productType = ($type === 'garments') ? 'Bridal Wear > Designer Outfits' : 'Jewellery > Heritage & Bridal Jewellery';
-    $colors = gmc_parse_colors($p['brand_color'] ?? '');
-    $size = trim((string)($p['size_avail'] ?? ''));
+    $productType = ($type === 'garments')
+        ? ($isRentalsFeed ? 'Bridal Wear on Rent > Designer Outfits' : 'Bridal Wear > Designer Outfits')
+        : ($isRentalsFeed ? 'Bridal Jewellery on Rent > Heritage Jewellery' : 'Jewellery > Heritage & Bridal Jewellery');
+
+    $highlights = $isRentalsFeed
+        ? [
+            '3-day standard rental (3–7 day plans available)',
+            'Custom fitting & steam sanitization included',
+            'Vile Parle East, Mumbai showroom trials (Tue–Sun)',
+            'Video call styling & 2–3 day pan-India courier',
+        ]
+        : [
+            $availMode === 'both' ? 'Available to Buy or Rent (3–7 days) in Mumbai' : 'Ready-to-buy with 7-day free returns across India',
+            'Vile Parle East, Mumbai showroom trials (Tue–Sun)',
+            'Custom fitting & sanitized luxury finish',
+            'Video call styling & pan-India doorstep delivery',
+        ];
 
     $out[] = '    <item>';
     $out[] = '      <g:id>' . gmc_xml_esc($gId) . '</g:id>';
@@ -410,11 +654,11 @@ foreach ($products as $p) {
         $out[] = '      <g:additional_image_link>' . gmc_xml_esc($extraImg) . '</g:additional_image_link>';
     }
     $out[] = '      <g:availability>' . $availability . '</g:availability>';
-    if ($compareAtPrice > $finalSale) {
+    if ($compareAtPrice > $finalPrice) {
         $out[] = '      <g:price>' . number_format($compareAtPrice, 2, '.', '') . ' INR</g:price>';
-        $out[] = '      <g:sale_price>' . number_format($finalSale, 2, '.', '') . ' INR</g:sale_price>';
+        $out[] = '      <g:sale_price>' . number_format($finalPrice, 2, '.', '') . ' INR</g:sale_price>';
     } else {
-        $out[] = '      <g:price>' . number_format($finalSale, 2, '.', '') . ' INR</g:price>';
+        $out[] = '      <g:price>' . number_format($finalPrice, 2, '.', '') . ' INR</g:price>';
     }
     $out[] = '      <g:brand>' . gmc_xml_esc($brand) . '</g:brand>';
     $out[] = '      <g:condition>new</g:condition>';
@@ -427,9 +671,18 @@ foreach ($products as $p) {
     if (!empty($colors)) {
         $out[] = '      <g:color>' . gmc_xml_esc(implode('/', array_slice($colors, 0, 3))) . '</g:color>';
     }
+    if ($material !== '') {
+        $out[] = '      <g:material>' . gmc_xml_esc($material) . '</g:material>';
+    }
     if ($size !== '') {
         $out[] = '      <g:size>' . gmc_xml_esc($size) . '</g:size>';
     }
+    foreach ($highlights as $hl) {
+        $out[] = '      <g:product_highlight>' . gmc_xml_esc($hl) . '</g:product_highlight>';
+    }
+    $out[] = '      <g:custom_label_0>' . gmc_xml_esc($modeLabel) . '</g:custom_label_0>';
+    $out[] = '      <g:custom_label_1>' . gmc_xml_esc($subLabel) . '</g:custom_label_1>';
+    $out[] = '      <g:custom_label_2>' . gmc_xml_esc($tierLabel) . '</g:custom_label_2>';
     $out[] = '      <g:gender>female</g:gender>';
     $out[] = '      <g:age_group>adult</g:age_group>';
     $out[] = '    </item>';
